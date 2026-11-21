@@ -670,19 +670,24 @@ After Phase 2 scoring, the pipeline computes, prints, and persists (`qa_coverage
 - MD&A parse % (`OK` / total) and Risk Factors status breakdown (`OK`, `MISSING`, `NO_MATERIAL_CHANGE`, `TOO_SHORT`, and `RF Fallback` signal count).
 - Signal scoring breakdown (`Scored`, `Baseline Unscored` for initial year-1 filings, and explicit enumeration of any non-baseline skipped rows — zero silent drops).
 
-### 15.2 Post-Filing Market Reaction Test (`src/04_evaluate_returns.py`)
-Evaluates signal efficacy using free `yfinance` split- and dividend-adjusted daily closes vs. `SPY` across forward trading-day horizons $k \in \{+5, +21, +63\}$:
+### 15.2 Post-Filing Market Reaction Test & v2.1 Econometric Validation (`src/04_evaluate_returns.py`)
+Evaluates signal efficacy using free `yfinance` split- and dividend-adjusted daily closes benchmarked against **both `SPY` and official SPDR GICS Sector ETFs** across forward trading-day horizons $k \in \{+5, +21, +63\}$:
 - **Zero-Leakage Entry Anchor (US/Eastern NYSE Calendar):**
   - Every filing stores its exact SEC SGML `acceptance_datetime` (`edgartools` `filing.accepted_at`), converted to `America/New_York`.
   - If accepted on a trading day **strictly before `15:30 ET`** (30-minute pre-close execution buffer), entry is anchored at **that trading day's `16:00 ET` close** — strictly after `acceptance_datetime`, so no pre-filing or same-day intraday return is captured.
   - If accepted at or after `15:30 ET` (near-close / after-hours), on a weekend/holiday, or if `acceptance_datetime` is missing, entry is anchored at the **next trading day's `16:00 ET` close** (`entry_date > acceptance_et.date()`).
-- **Forward Excess Return Formula:**
-  $$\text{ExcessReturn}_{i, k} = \left(\frac{P^{\text{adj}}_{i, t_0 + k}}{P^{\text{adj}}_{i, t_0}} - 1\right) - \left(\frac{P^{\text{adj}}_{\text{SPY}, t_0 + k}}{P^{\text{adj}}_{\text{SPY}, t_0}} - 1\right)$$
-- **Statistical Reporting (`return_evaluations` & `validation_summary` tables + `Empirical_Validation` Excel Tab):**
-  - Spearman Rank IC ($\rho_s$), $t$-statistic ($t = \rho_s \sqrt{(N-2)/(1-\rho_s^2)}$), and two-sided $p$-value for `divergence_score`, `fundamentals_score`, `tone_score`, `accrual_ratio`, and `mda_disclosure_drift`.
-  - Quintile bucket ($D = F - T$ ascending: `Q1_BULLISH` [lowest $D$; $T > F$] $\to$ `Q5_BEARISH` [highest $D$; $F > T$]) and deterministic signal regime mean/median excess returns, positive hit rates, and `Q1_BULLISH - Q5_BEARISH` Welch two-sample $t$-test spread.
+- **GICS Sector-ETF Benchmarking (v2.1, Fail-Loud Mapping):**
+  - Every ticker in the 26-name non-financial Dow universe is strictly mapped to its SPDR GICS Sector ETF (raising `ValueError` if any ticker is unmapped): `XLK` (`AAPL`, `CRM`, `CSCO`, `IBM`, `INTC`, `MSFT`, `NVDA`), `XLV` (`AMGN`, `JNJ`, `MRK`, `UNH`), `XLI` (`BA`, `CAT`, `HON`, `MMM`), `XLY` (`AMZN`, `HD`, `MCD`, `NKE`), `XLP` (`KO`, `PG`, `WMT`), `XLC` (`DIS`, `VZ`), `XLE` (`CVX`), and `XLB` (`SHW`).
+  - Both benchmarks use the exact same zero-leakage entry/exit closes ($t_0, t_0 + k$):
+    $$\text{ExcessReturn}^{\text{SPY}}_{i, k} = \left(\frac{P^{\text{adj}}_{i, t_0 + k}}{P^{\text{adj}}_{i, t_0}} - 1\right) - \left(\frac{P^{\text{adj}}_{\text{SPY}, t_0 + k}}{P^{\text{adj}}_{\text{SPY}, t_0}} - 1\right), \qquad \text{ExcessReturn}^{\text{SecETF}}_{i, k} = \left(\frac{P^{\text{adj}}_{i, t_0 + k}}{P^{\text{adj}}_{i, t_0}} - 1\right) - \left(\frac{P^{\text{adj}}_{\text{ETF}(i), t_0 + k}}{P^{\text{adj}}_{\text{ETF}(i), t_0}} - 1\right)$$
+- **Pooled & Quarterly Fama-MacBeth Cross-Sectional Rank IC (v2.1):**
+  - **Pooled Rank IC:** Spearman $\rho_s$, $t = \rho_s \sqrt{(N-2)/(1-\rho_s^2)}$, and two-sided $p$-value for `divergence_score`, `fundamentals_score`, `tone_score`, `accrual_ratio`, and `mda_disclosure_drift` against both `SPY` and `Sector-ETF` excess returns.
+  - **Quarterly Fama-MacBeth (1973) Cross-Sectional Rank IC:** To address earnings-season clustering and overlapping `+63d` windows, scored filings are grouped by calendar filing quarter (`YYYY-Q#`), cross-sectional Spearman Rank IC $\rho_q$ is computed in each quarter with $n_q \ge 10$ non-null observations, and inference is performed over the $Q$ quarterly time-series observations:
+    $$\overline{\rho} = \frac{1}{Q}\sum_{q=1}^{Q}\rho_q, \qquad t_{\text{FM}} = \frac{\overline{\rho}}{s_{\rho} / \sqrt{Q}} \sim t_{Q-1}$$
+    reporting $\overline{\rho}$, $t_{\text{FM}}$, two-sided $p$-value, qualifying quarters $Q$, and expected-sign quarterly hit rate (`%` of quarters matching theoretical factor sign).
+  - Quintile bucket ($D = F - T$ ascending: `Q1_BULLISH` [lowest $D$; $T > F$] $\to$ `Q5_BEARISH` [highest $D$; $F > T$]) and deterministic signal regime mean/median excess returns, positive hit rates, and `Q1_BULLISH - Q5_BEARISH` Welch two-sample $t$-test spread across both `SPY` and `Sector-ETF` benchmarks.
 - **Publication-Grade Visuals (`outputs/charts/`):**
-  1. `bucket_excess_returns.png` — Quintile excess return bar chart with embedded Spearman Rank IC & $t$-stat callout.
-  2. `signal_ic_and_regimes.png` — Component Rank IC across horizons + deterministic regime `+63d` excess return comparison.
+  1. `bucket_excess_returns.png` — Quintile excess return bar chart with embedded Pooled & Fama-MacBeth Spearman Rank IC callout.
+  2. `signal_ic_and_regimes.png` — 2×2 econometric grid comparing Pooled vs. Quarterly Fama-MacBeth Rank IC across `+5d`, `+21d`, and `+63d` for both `SPY` and `GICS Sector-ETF`, plus deterministic regime `+63d` excess return comparison (`SPY` vs. `Sector-ETF`).
   3. `case_study_timeline.png` — Flagged ticker Fundamentals vs. Management Tone timeline aligned with rebased stock vs. `SPY` performance and post-filing excess return callouts.
 

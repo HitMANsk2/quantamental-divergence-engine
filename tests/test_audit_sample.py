@@ -708,3 +708,177 @@ def test_divergence_sign_and_quintile_consistency():
         assert any("Divergence Sign Convention (D = F - T)" in v for v in meth_vals)
         assert any("Quintile & Spread Sign Mapping" in v for v in meth_vals)
 
+
+# ---------------------------------------------------------------------------
+# 11. v2.1 GICS Sector-ETF Mapping & Sector-Excess Alignment Tests
+# ---------------------------------------------------------------------------
+
+
+def test_gics_sector_etf_mapping_and_sector_excess_alignment():
+    """Verify 100% GICS Sector-ETF mapping coverage, fail-loud guard, and exact sector-excess alignment."""
+    from src.common import SECTOR_ETF_NAMES, TICKER_TO_SECTOR_ETF, resolve_sector_etf
+
+    expected_etfs = {"XLK", "XLV", "XLI", "XLP", "XLY", "XLE", "XLC", "XLB"}
+    assert set(SECTOR_ETF_NAMES.keys()) == expected_etfs
+
+    # 100% coverage of all 26 non-financial Dow tickers, every ETF valid & represented
+    mapped = returns_mod.validate_sector_etf_mapping(DOW_26_NON_FINANCIAL_TICKERS)
+    assert set(mapped.keys()) == set(DOW_26_NON_FINANCIAL_TICKERS)
+    assert {etf for etf, _ in mapped.values()} == expected_etfs
+    assert set(TICKER_TO_SECTOR_ETF.keys()) == set(DOW_26_NON_FINANCIAL_TICKERS)
+
+    # Spot-check representative GICS classifications
+    assert resolve_sector_etf("NVDA")[0] == "XLK"
+    assert resolve_sector_etf("JNJ")[0] == "XLV"
+    assert resolve_sector_etf("CAT")[0] == "XLI"
+    assert resolve_sector_etf("WMT")[0] == "XLP"
+    assert resolve_sector_etf("AMZN")[0] == "XLY"
+    assert resolve_sector_etf("CVX")[0] == "XLE"
+    assert resolve_sector_etf("DIS")[0] == "XLC"
+    assert resolve_sector_etf("SHW")[0] == "XLB"
+
+    # Must fail loudly on unmapped ticker or excluded financial ticker
+    with pytest.raises(ValueError, match="Unmapped GICS Sector ETF"):
+        resolve_sector_etf("UNMAPPED_XYZ")
+    with pytest.raises(ValueError, match="Unmapped GICS Sector ETF"):
+        returns_mod.validate_sector_etf_mapping(["AAPL", "JPM"])
+
+    # Live SQLite check: every evaluated filing has valid sector_etf, filing_quarter, and exact excess alignment
+    if DEFAULT_DB_PATH.is_file():
+        conn = get_db_connection(DEFAULT_DB_PATH)
+        rows = conn.execute("SELECT * FROM return_evaluations").fetchall()
+        conn.close()
+        assert len(rows) >= 300
+        for r in rows:
+            exp_etf, exp_name = resolve_sector_etf(r["ticker"])
+            assert r["sector_etf"] == exp_etf
+            assert r["sector_name"] == exp_name
+            assert r["filing_quarter"] == returns_mod.filing_date_to_calendar_quarter(r["filing_date"])
+            for h in (5, 21, 63):
+                stk = r[f"stock_ret_{h}d"]
+                spy = r[f"spy_ret_{h}d"]
+                ex_spy = r[f"excess_ret_{h}d"]
+                sec = r[f"sector_ret_{h}d"]
+                ex_sec = r[f"sector_excess_ret_{h}d"]
+                if stk is not None:
+                    assert spy is not None and sec is not None
+                    assert ex_spy == pytest.approx(stk - spy, abs=1e-12)
+                    assert ex_sec == pytest.approx(stk - sec, abs=1e-12)
+                else:
+                    assert ex_spy is None and ex_sec is None
+
+
+# ---------------------------------------------------------------------------
+# 12. v2.1 Quarterly Fama-MacBeth Cross-Sectional Rank IC Math & Audit Test
+# ---------------------------------------------------------------------------
+
+
+def test_fama_macbeth_quarterly_ic_aggregation_math():
+    """Verify Fama-MacBeth quarterly IC exclusion (n < 10), t-stat/p-value math, hit rate, and live audit."""
+    import math
+    import pandas as pd
+    from scipy import stats
+
+    # Build deterministic 4-quarter panel:
+    #   2024-Q1 (n=10): exact negative monotonic rank  -> rho = -1.0
+    #   2024-Q2 (n=10): one adjacent swap negative     -> rho ≈ -0.9879
+    #   2024-Q3 (n=10): exact positive monotonic rank  -> rho = +1.0 (tests mixed-sign hit_rate = 2/3 vs 1/3)
+    #   2024-Q4 (n=6 < 10): MUST be excluded by min_quarter_obs=10!
+    q1_x = list(range(1, 11))
+    q1_y = list(range(10, 0, -1))  # rho = -1.0
+
+    q2_x = list(range(1, 11))
+    q2_y = [10, 9, 8, 7, 5, 6, 4, 3, 2, 1]  # one adjacent swap -> rho ≈ -0.9879
+
+    q3_x = list(range(1, 11))
+    q3_y = list(range(1, 11))  # rho = +1.0
+
+    q4_x = list(range(1, 7))
+    q4_y = list(range(1, 7))  # positive +1.0, but n=6 < 10 -> MUST NOT enter FM stats!
+
+    records = []
+    for q_lbl, xs, ys in [
+        ("2024-Q1", q1_x, q1_y),
+        ("2024-Q2", q2_x, q2_y),
+        ("2024-Q3", q3_x, q3_y),
+        ("2024-Q4", q4_x, q4_y),
+    ]:
+        for xv, yv in zip(xs, ys):
+            records.append({"filing_quarter": q_lbl, "sig": float(xv), "ret": float(yv)})
+    df = pd.DataFrame(records)
+
+    res_neg = returns_mod.compute_fama_macbeth_quarterly_ic(
+        df, signal_col="sig", ret_col="ret", expected_sign=-1, min_quarter_obs=10
+    )
+    ref_ics = np.array([
+        float(stats.spearmanr(q1_x, q1_y).statistic),
+        float(stats.spearmanr(q2_x, q2_y).statistic),
+        float(stats.spearmanr(q3_x, q3_y).statistic),
+    ])
+    ref_mean = float(np.mean(ref_ics))
+    ref_se = float(np.std(ref_ics, ddof=1) / math.sqrt(3))
+    ref_t = ref_mean / ref_se
+    ref_p = float(2.0 * stats.t.sf(abs(ref_t), df=2))
+    tt = stats.ttest_1samp(ref_ics, 0.0)
+
+    assert res_neg["n_quarters"] == 3
+    assert res_neg["n_obs"] == 30
+    assert len(res_neg["excluded_quarters"]) == 1
+    assert res_neg["excluded_quarters"][0] == {"quarter": "2024-Q4", "n": 6}
+    assert res_neg["mean_ic"] == pytest.approx(ref_mean, abs=1e-12)
+    assert res_neg["t_stat"] == pytest.approx(ref_t, abs=1e-12)
+    assert res_neg["t_stat"] == pytest.approx(float(tt.statistic), abs=1e-12)
+    assert res_neg["p_value"] == pytest.approx(ref_p, abs=1e-12)
+    assert res_neg["p_value"] == pytest.approx(float(tt.pvalue), abs=1e-12)
+    assert res_neg["hit_rate"] == pytest.approx(2.0 / 3.0, abs=1e-12)  # 2 of 3 qualifying quarters < 0
+
+    # With expected_sign = +1, hit_rate should be 1/3 (only 2024-Q3 > 0)
+    res_pos = returns_mod.compute_fama_macbeth_quarterly_ic(
+        df, signal_col="sig", ret_col="ret", expected_sign=+1, min_quarter_obs=10
+    )
+    assert res_pos["hit_rate"] == pytest.approx(1.0 / 3.0, abs=1e-12)
+
+    # Live SQLite & Excel audit for v2.1 side-by-side metrics
+    if DEFAULT_DB_PATH.is_file():
+        conn = get_db_connection(DEFAULT_DB_PATH)
+        val_groups = {
+            r["metric_group"]
+            for r in conn.execute("SELECT DISTINCT metric_group FROM validation_summary").fetchall()
+        }
+        assert {
+            "RANK_IC",
+            "RANK_IC_SECTOR",
+            "FM_QUARTERLY_IC_SPY",
+            "FM_QUARTERLY_IC_SECTOR",
+            "QUINTILE_BUCKET",
+            "QUINTILE_BUCKET_SECTOR",
+            "LONG_SHORT_SPREAD",
+            "LONG_SHORT_SPREAD_SECTOR",
+            "REGIME_BUCKET",
+            "REGIME_BUCKET_SECTOR",
+        }.issubset(val_groups)
+
+        fm_rows = conn.execute(
+            "SELECT * FROM validation_summary WHERE method = 'FAMA_MACBETH_QUARTERLY'"
+        ).fetchall()
+        conn.close()
+        assert len(fm_rows) == 30  # 5 factors x 3 horizons x 2 benchmarks
+        for fr in fm_rows:
+            assert fr["n_quarters"] >= 14
+            assert 0.0 <= fr["expected_sign_hit_rate"] <= 1.0
+
+    if DEFAULT_REPORT_PATH.is_file():
+        wb = openpyxl.load_workbook(DEFAULT_REPORT_PATH, data_only=False)
+        emp_vals = [str(v) for row in wb["Empirical_Validation"].iter_rows(values_only=True) for v in row if v is not None]
+        for expected_hdr in (
+            "Pooled SPY IC",
+            "Pooled SecETF IC",
+            "FM Qtr SPY Mean IC",
+            "FM Qtr SecETF Mean IC",
+            "FM SPY Hit %",
+            "FM SecETF Hit %",
+            "SecETF Ex +21d",
+        ):
+            assert expected_hdr in emp_vals, f"Missing v2.1 header {expected_hdr!r} in Empirical_Validation"
+
+

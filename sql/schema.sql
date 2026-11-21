@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS divergence_signals (
 CREATE INDEX IF NOT EXISTS idx_signals_pit_regime
     ON divergence_signals(filing_date, divergence_regime, divergence_score);
 
--- 9. Post-Filing Forward Excess Return Evaluations (v2: strictly anchored after acceptance_datetime)
+-- 9. Post-Filing Forward Excess Return Evaluations (v2.1: SPY + GICS Sector-ETF, strictly anchored after acceptance_datetime)
 CREATE TABLE IF NOT EXISTS return_evaluations (
     accession_number        TEXT PRIMARY KEY REFERENCES filings(accession_number) ON DELETE CASCADE,
     run_id                  TEXT NOT NULL REFERENCES pipeline_runs(run_id),
@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS return_evaluations (
     form_type               TEXT NOT NULL,
     period_end_date         TEXT NOT NULL,
     filing_date             TEXT NOT NULL,
+    filing_quarter          TEXT,                  -- Calendar filing quarter (e.g., '2026-Q3')
+    sector_etf              TEXT,                  -- SPDR GICS Sector ETF (XLK, XLV, XLI, XLP, XLY, XLE, XLC, XLB)
+    sector_name             TEXT,                  -- Official GICS Sector Name
     acceptance_datetime     TEXT,
     acceptance_et           TEXT,
     entry_rule              TEXT NOT NULL,
@@ -214,14 +217,20 @@ CREATE TABLE IF NOT EXISTS return_evaluations (
     stock_ret_5d            REAL,
     spy_ret_5d              REAL,
     excess_ret_5d           REAL,
+    sector_ret_5d           REAL,
+    sector_excess_ret_5d    REAL,
     exit_date_5d            TEXT,
     stock_ret_21d           REAL,
     spy_ret_21d             REAL,
     excess_ret_21d          REAL,
+    sector_ret_21d          REAL,
+    sector_excess_ret_21d   REAL,
     exit_date_21d           TEXT,
     stock_ret_63d           REAL,
     spy_ret_63d             REAL,
     excess_ret_63d          REAL,
+    sector_ret_63d          REAL,
+    sector_excess_ret_63d   REAL,
     exit_date_63d           TEXT,
     computed_at             TEXT NOT NULL
 );
@@ -229,20 +238,24 @@ CREATE TABLE IF NOT EXISTS return_evaluations (
 CREATE INDEX IF NOT EXISTS idx_returns_ticker_entry
     ON return_evaluations(ticker, entry_date);
 
--- 10. Empirical Validation Summary Metrics (Spearman Rank IC, t-stats, Bucket Excess Returns)
+-- 10. Empirical Validation Summary Metrics (v2.1: Pooled + Quarterly Fama-MacBeth IC, SPY + Sector-ETF)
 CREATE TABLE IF NOT EXISTS validation_summary (
     summary_id              INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id                  TEXT NOT NULL REFERENCES pipeline_runs(run_id),
-    metric_group            TEXT NOT NULL,         -- 'RANK_IC', 'QUINTILE_BUCKET', 'REGIME_BUCKET', 'LONG_SHORT_SPREAD'
+    metric_group            TEXT NOT NULL,         -- 'RANK_IC', 'RANK_IC_SECTOR', 'FM_QUARTERLY_IC_SPY', 'FM_QUARTERLY_IC_SECTOR', 'QUINTILE_BUCKET', ...
+    benchmark               TEXT NOT NULL DEFAULT 'SPY',       -- 'SPY' or 'SECTOR_ETF'
+    method                  TEXT NOT NULL DEFAULT 'POOLED',    -- 'POOLED' or 'FAMA_MACBETH_QUARTERLY'
     label                   TEXT NOT NULL,
     horizon_days            INTEGER NOT NULL,      -- 5, 21, 63
     n_obs                   INTEGER NOT NULL,
+    n_quarters              INTEGER,               -- Qualifying calendar quarters (n >= 10) for Fama-MacBeth
     spearman_ic             REAL,
     t_stat                  REAL,
     p_value                 REAL,
     mean_excess_ret         REAL,
     median_excess_ret       REAL,
     hit_rate_pos            REAL,
+    expected_sign_hit_rate  REAL,                  -- % of quarters with expected IC sign (Fama-MacBeth)
     notes                   TEXT,
     computed_at             TEXT NOT NULL
 );

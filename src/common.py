@@ -35,6 +35,68 @@ DOW_26_NON_FINANCIAL_TICKERS: tuple[str, ...] = (
 # due to structurally non-comparable balance-sheet and operating-cash-flow accounting.
 EXCLUDED_FINANCIAL_DOW_TICKERS: tuple[str, ...] = ("AXP", "GS", "JPM", "TRV", "V")
 
+# v2.1 Official GICS Sector -> SPDR Select Sector ETF mapping for all 26 non-financial Dow tickers
+TICKER_TO_SECTOR_ETF: dict[str, str] = {
+    # Information Technology (7)
+    "AAPL": "XLK",
+    "CRM": "XLK",
+    "CSCO": "XLK",
+    "IBM": "XLK",
+    "INTC": "XLK",
+    "MSFT": "XLK",
+    "NVDA": "XLK",
+    # Health Care (4)
+    "AMGN": "XLV",
+    "JNJ": "XLV",
+    "MRK": "XLV",
+    "UNH": "XLV",
+    # Industrials (4)
+    "BA": "XLI",
+    "CAT": "XLI",
+    "HON": "XLI",
+    "MMM": "XLI",
+    # Consumer Discretionary (4)
+    "AMZN": "XLY",
+    "HD": "XLY",
+    "MCD": "XLY",
+    "NKE": "XLY",
+    # Consumer Staples (3)
+    "KO": "XLP",
+    "PG": "XLP",
+    "WMT": "XLP",
+    # Communication Services (2)
+    "DIS": "XLC",
+    "VZ": "XLC",
+    # Energy (1)
+    "CVX": "XLE",
+    # Materials (1)
+    "SHW": "XLB",
+}
+
+SECTOR_ETF_NAMES: dict[str, str] = {
+    "XLK": "Information Technology",
+    "XLV": "Health Care",
+    "XLI": "Industrials",
+    "XLP": "Consumer Staples",
+    "XLY": "Consumer Discretionary",
+    "XLE": "Energy",
+    "XLC": "Communication Services",
+    "XLB": "Materials",
+}
+
+
+def resolve_sector_etf(ticker: str) -> tuple[str, str]:
+    """Return (sector_etf, sector_name) for a ticker; fail loudly if unmapped."""
+    sym = ticker.strip().upper()
+    if sym not in TICKER_TO_SECTOR_ETF:
+        raise ValueError(
+            f"Unmapped GICS Sector ETF for ticker {ticker!r}. "
+            f"Every universe ticker must be explicitly mapped in TICKER_TO_SECTOR_ETF."
+        )
+    etf = TICKER_TO_SECTOR_ETF[sym]
+    return etf, SECTOR_ETF_NAMES[etf]
+
+
 DEFAULT_TICKERS: list[str] = list(DOW_26_NON_FINANCIAL_TICKERS)
 DEFAULT_START_DATE = "2022-01-01"
 DEFAULT_EDGAR_IDENTITY = "AaryanResearch research@example.com"
@@ -97,22 +159,42 @@ def get_db_connection(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connecti
 
 
 def init_db(conn: sqlite3.Connection, schema_path: Path = SCHEMA_PATH) -> None:
-    """Apply sql/schema.sql idempotently and migrate v1 -> v2 columns if needed."""
+    """Apply sql/schema.sql idempotently and migrate v1 -> v2 -> v2.1 columns if needed."""
     ddl = schema_path.read_text(encoding="utf-8")
     conn.executescript(ddl)
 
-    # Safe idempotent v1 -> v2 column migrations on existing databases
-    existing_cols = {
-        r["name"] for r in conn.execute("PRAGMA table_info(divergence_signals)").fetchall()
+    # Safe idempotent column migrations across existing databases
+    table_migrations: dict[str, list[tuple[str, str]]] = {
+        "divergence_signals": [
+            ("avg_total_assets", "REAL"),
+            ("accrual_ratio", "REAL"),
+            ("winsor_p05_p95_applied", "INTEGER NOT NULL DEFAULT 1"),
+        ],
+        "return_evaluations": [
+            ("filing_quarter", "TEXT"),
+            ("sector_etf", "TEXT"),
+            ("sector_name", "TEXT"),
+            ("sector_ret_5d", "REAL"),
+            ("sector_excess_ret_5d", "REAL"),
+            ("sector_ret_21d", "REAL"),
+            ("sector_excess_ret_21d", "REAL"),
+            ("sector_ret_63d", "REAL"),
+            ("sector_excess_ret_63d", "REAL"),
+        ],
+        "validation_summary": [
+            ("benchmark", "TEXT NOT NULL DEFAULT 'SPY'"),
+            ("method", "TEXT NOT NULL DEFAULT 'POOLED'"),
+            ("n_quarters", "INTEGER"),
+            ("expected_sign_hit_rate", "REAL"),
+        ],
     }
-    migrations = [
-        ("avg_total_assets", "REAL"),
-        ("accrual_ratio", "REAL"),
-        ("winsor_p05_p95_applied", "INTEGER NOT NULL DEFAULT 1"),
-    ]
-    for col, col_def in migrations:
-        if col not in existing_cols:
-            conn.execute(f"ALTER TABLE divergence_signals ADD COLUMN {col} {col_def};")
+    for tbl, migrations in table_migrations.items():
+        existing_cols = {
+            r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+        }
+        for col, col_def in migrations:
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_def};")
     conn.commit()
 
 
