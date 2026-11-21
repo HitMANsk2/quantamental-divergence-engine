@@ -221,3 +221,18 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Quantamental Divergence Engine runtime artifacts & caches
+.venv/
+data/
+.edgar_cache/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Keep generated verified Excel report tracked
+!outputs/
+!outputs/divergence_report.xlsx
+
