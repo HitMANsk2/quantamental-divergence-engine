@@ -680,7 +680,7 @@ Evaluates signal efficacy using free `yfinance` split- and dividend-adjusted dai
   $$\text{ExcessReturn}_{i, k} = \left(\frac{P^{\text{adj}}_{i, t_0 + k}}{P^{\text{adj}}_{i, t_0}} - 1\right) - \left(\frac{P^{\text{adj}}_{\text{SPY}, t_0 + k}}{P^{\text{adj}}_{\text{SPY}, t_0}} - 1\right)$$
 - **Statistical Reporting (`return_evaluations` & `validation_summary` tables + `Empirical_Validation` Excel Tab):**
   - Spearman Rank IC ($\rho_s$), $t$-statistic ($t = \rho_s \sqrt{(N-2)/(1-\rho_s^2)}$), and two-sided $p$-value for `divergence_score`, `fundamentals_score`, `tone_score`, `accrual_ratio`, and `mda_disclosure_drift`.
-  - Quintile bucket (`Q1_BULLISH` $\to$ `Q5_BEARISH`) and deterministic signal regime mean/median excess returns, positive hit rates, and `Q1 - Q5` Welch two-sample $t$-test spread.
+  - Quintile bucket ($D = F - T$ ascending: `Q1_BULLISH` [lowest $D$; $T > F$] $\to$ `Q5_BEARISH` [highest $D$; $F > T$]) and deterministic signal regime mean/median excess returns, positive hit rates, and `Q1_BULLISH - Q5_BEARISH` Welch two-sample $t$-test spread.
 - **Publication-Grade Visuals (`outputs/charts/`):**
   1. `bucket_excess_returns.png` — Quintile excess return bar chart with embedded Spearman Rank IC & $t$-stat callout.
   2. `signal_ic_and_regimes.png` — Component Rank IC across horizons + deterministic regime `+63d` excess return comparison.

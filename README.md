@@ -4,7 +4,7 @@
 
 A 100% free, fully deterministic, zero-ML/LLM, strictly point-in-time SEC EDGAR quantamental research pipeline comparing XBRL financial fundamentals (including Average-Total-Assets-scaled Sloan accruals and YTD-standardized 10-Q cash flows) against Loughran-McDonald tone and TF-IDF disclosure drift across `10-K` and `10-Q` filings, validated against strictly look-ahead-free post-filing excess returns vs. `SPY`.
 
-> **Project Status (v2.0 Complete & Verified):** Backfilled across **26 non-financial Dow 30 US equities** (`2022-01-01` through `2026-11-20`, `517` filings, `0` ingestion errors), with expanding point-in-time 5th/95th winsorization, an audited Data QA Gate (zero silent drops), post-filing market reaction tests (`389` filing events vs. `SPY`), **`11/11` automated unit & audit tests passing**, an 8-tab Excel workbook ([`outputs/divergence_report.xlsx`](outputs/divergence_report.xlsx)), and 3 empirical charts in [`outputs/charts/`](outputs/charts/). Full specification in [`SPEC.md`](SPEC.md).
+> **Project Status (v2.0 Complete & Verified):** Backfilled across **26 non-financial Dow 30 US equities** (`2022-01-01` through `2026-11-20`, `517` filings, `0` ingestion errors), with expanding point-in-time 5th/95th winsorization, an audited Data QA Gate (zero silent drops), post-filing market reaction tests (`389` filing events vs. `SPY`), **`12/12` automated unit & audit tests passing**, an 8-tab Excel workbook ([`outputs/divergence_report.xlsx`](outputs/divergence_report.xlsx)), and 3 empirical charts in [`outputs/charts/`](outputs/charts/). Full specification in [`SPEC.md`](SPEC.md).
 
 ---
 
@@ -43,6 +43,11 @@ Executed on all `517` discovered non-amended `10-K` and `10-Q` filings (`2022-01
 
 ## Empirical Validation — Post-Filing Market Reaction vs. `SPY`
 
+> **Sign Convention (`D = F - T`):** `Divergence Score` is defined strictly as $D = F - T$ (`Fundamentals Score - Management Tone & Stability Score`).
+> - **Positive $D$ ($F > T$, `Q5_BEARISH`, `BEARISH_DIVERGENCE` when $D \ge +1.00$ and $T < 0$):** Strong backward-looking GAAP financials outpacing deteriorating or heavily rewritten narrative (**bearish red flag**).
+> - **Negative $D$ ($T > F$, `Q1_BULLISH`, `BULLISH_DIVERGENCE` when $D \le -1.00$ and $T > 0$):** Weak backward-looking financials paired with improving/stabilizing narrative (**bullish turnaround**).
+> - Consequently, under the bearish-divergence hypothesis, the expected Spearman Rank IC of $D = F - T$ vs. forward excess returns is **negative**, and the directional long-short portfolio is `Q1_BULLISH - Q5_BEARISH` (**Long Bullish Divergence, Short Bearish Divergence**).
+
 All post-filing excess returns (`Stock Adj Close Return - SPY Adj Close Return`) are strictly out-of-sample and look-ahead-free across `+5d`, `+21d`, and `+63d` trading days (`2022–2026`, $N = 362\text{–}387$ filing events):
 
 ### 1. Factor Spearman Rank IC vs. Forward Excess Returns
@@ -57,14 +62,14 @@ All post-filing excess returns (`Stock Adj Close Return - SPY Adj Close Return`)
 
 ### 2. Divergence Quintile Forward Excess Returns vs. `SPY`
 
-| Divergence Quintile | `+5d` Mean / Median ($N$) | `+21d` Mean / Median ($N$) | `+63d` Mean / Median ($N$) |
+| Divergence Quintile (`D = F - T` Ascending) | `+5d` Mean / Median ($N$) | `+21d` Mean / Median ($N$) | `+63d` Mean / Median ($N$) |
 |---|---:|---:|---:|
-| **`Q1_BULLISH`** (Lowest $D$) | `-0.18%` / `-0.60%` (`78`) | `-1.17%` / `-1.99%` (`76`) | `-0.62%` / `-2.80%` (`74`) |
+| **`Q1_BULLISH`** (Lowest $D = F - T$; $T > F$) | `-0.18%` / `-0.60%` (`78`) | `-1.17%` / `-1.99%` (`76`) | `-0.62%` / `-2.80%` (`74`) |
 | **`Q2`** | `-0.60%` / `-0.35%` (`78`) | `-0.48%` / `-0.67%` (`74`) | `-2.97%` / `-2.56%` (`72`) |
-| **`Q3_MID`** | `+0.29%` / `+0.44%` (`77`) | `-0.82%` / `-1.15%` (`75`) | `-1.81%` / `-3.89%` (`74`) |
+| **`Q3_MID`** (Neutral) | `+0.29%` / `+0.44%` (`77`) | `-0.82%` / `-1.15%` (`75`) | `-1.81%` / `-3.89%` (`74`) |
 | **`Q4`** | `+0.22%` / `-0.27%` (`77`) | `+0.86%` / `-0.56%` (`74`) | `-0.99%` / `-2.26%` (`72`) |
-| **`Q5_BEARISH`** (Highest $D$) | `-0.20%` / `-0.10%` (`77`) | `-0.47%` / `-1.63%` (`72`) | `+1.09%` / `-1.18%` (`70`) |
-| **`Q1 - Q5` Long-Short Spread** | `+0.02%` (Welch $t = +0.03$, $p = 0.975$) | `-0.70%` (Welch $t = -0.61$, $p = 0.540$) | `-1.71%` (Welch $t = -0.74$, $p = 0.458$) |
+| **`Q5_BEARISH`** (Highest $D = F - T$; $F > T$) | `-0.20%` / `-0.10%` (`77`) | `-0.47%` / `-1.63%` (`72`) | `+1.09%` / `-1.18%` (`70`) |
+| **`Q1_BULLISH - Q5_BEARISH` Spread** (Long Bullish − Short Bearish) | `+0.02%` (Welch $t = +0.03$, $p = 0.975$) | `-0.70%` (Welch $t = -0.61$, $p = 0.540$) | `-1.71%` (Welch $t = -0.74$, $p = 0.458$) |
 
 ### Empirical Takeaways (Reported Without Curve-Fitting)
 - **Accounting Accrual Signal Validates Cleanly:** The Average-Total-Assets-scaled Sloan Accrual Ratio (`(NI - OCF) / Avg Total Assets`) exhibits a strong, statistically significant negative Rank IC at **`+5d` (`-0.1340`, $p = 0.008$)** and **`+21d` (`-0.1747`, $p = 0.001$)** — confirming that high non-cash accruals predict post-filing underperformance even among liquid mega-cap Dow stocks.
@@ -92,7 +97,7 @@ All post-filing excess returns (`Stock Adj Close Return - SPY Adj Close Return`)
 
 ## Latest Cross-Sectional Snapshot (As-Of `2026-11-20` — Top Extremes)
 
-| Ticker | Form | Period | `period_end_date` | `filing_date` | Rev YoY | Op Margin $\Delta$ | Accrual Ratio | MD&A Cosine Sim | F-Score | T-Score | D-Score | Regime |
+| Ticker | Form | Period | `period_end_date` | `filing_date` | Rev YoY | Op Margin $\Delta$ | Accrual Ratio | MD&A Cosine Sim | F-Score | T-Score | D-Score (F-T) | Regime |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | **CVX** | `10-Q` | `FY2026 Q3` | `2026-09-30` | `2026-11-05` | `+35.4%` | `+9.65pp` | `-1.83%` | `0.853` | `+2.18` | `-1.52` | **`+3.70`** | `BEARISH_DIVERGENCE` |
 | **INTC** | `10-Q` | `FY2026 Q3` | `2026-09-26` | `2026-10-30` | `+20.9%` | `+10.27pp` | `-0.82%` | `0.843` | `+1.31` | `-0.98` | **`+2.29`** | `BEARISH_DIVERGENCE` |
@@ -136,7 +141,7 @@ quantamental-divergence-engine/
 │   ├── 03_export_report.py              # Phase 3: 8-tab openpyxl Excel workbook builder
 │   └── 04_evaluate_returns.py           # Phase 4: Look-ahead-free yfinance vs. SPY return test & charts
 ├── tests/
-│   └── test_audit_sample.py             # 11 unit & live v2 audit tests (all passing)
+│   └── test_audit_sample.py             # 12 unit & live v2 audit tests (all passing)
 ├── outputs/
 │   ├── divergence_report.xlsx           # Verified 8-tab Excel workbook (tracked)
 │   └── charts/                          # 3 publication-grade matplotlib PNGs (tracked)
@@ -157,7 +162,7 @@ python src/01_ingest_edgar.py            # Phase 1: 26 non-financial Dow 30 back
 python src/02_compute_signals.py         # Phase 2: LM + PiT TF-IDF + PiT 5/95 winsorized z-scores + QA Gate
 python src/04_evaluate_returns.py        # Phase 4: Post-filing excess returns vs. SPY + outputs/charts/*.png
 python src/03_export_report.py           # Phase 3: 8-tab Excel workbook -> outputs/divergence_report.xlsx
-pytest -v tests/test_audit_sample.py     # Verify all 11 unit & live v2 audit tests
+pytest -v tests/test_audit_sample.py     # Verify all 12 unit & live v2 audit tests
 ```
 
 ---

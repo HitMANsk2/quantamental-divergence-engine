@@ -192,7 +192,13 @@ def compute_spearman_stats(x_vals: list[float], y_vals: list[float]) -> dict[str
 
 
 def assign_divergence_quintiles(scores: pd.Series) -> pd.Series:
-    """Deterministically assign 5 equal-frequency divergence quintiles (Q1_BULLISH -> Q5_BEARISH)."""
+    """Deterministically assign 5 ascending equal-frequency quintiles on D = F - T.
+
+    Mapping:
+      - Q1_BULLISH: lowest / most negative D = F - T (Tone > Fundamentals; Bullish Divergence)
+      - Q3_MID:     middle / neutral D
+      - Q5_BEARISH: highest / most positive D = F - T (Fundamentals > Tone; Bearish Divergence)
+    """
     valid = scores.dropna()
     out = pd.Series(index=scores.index, dtype="object")
     if len(valid) < 5:
@@ -272,18 +278,18 @@ def _generate_charts(
     ax.axhline(0.0, color="#334155", linewidth=1.0, zorder=4)
     ax.set_xticks(x)
     pretty_q = [
-        "Q1\n(Most Bullish\nDiv.)",
+        "Q1_BULLISH\n(Lowest D = F - T;\nT > F)",
         "Q2",
-        "Q3\n(Neutral)",
+        "Q3_MID\n(Neutral)",
         "Q4",
-        "Q5\n(Most Bearish\nDiv.)",
+        "Q5_BEARISH\n(Highest D = F - T;\nF > T)",
     ]
-    ax.set_xticklabels(pretty_q, fontsize=9.5, fontweight="bold", color="#1E293B")
+    ax.set_xticklabels(pretty_q, fontsize=9.0, fontweight="bold", color="#1E293B")
     ax.set_ylabel("Mean Post-Filing Excess Return vs. SPY (%)", fontsize=10.5, fontweight="bold", color=navy)
     ax.set_title(
-        "Post-Filing Forward Excess Returns vs. SPY by Quantamental Divergence Quintile\n"
+        "Post-Filing Forward Excess Returns vs. SPY by Quantamental Divergence Quintile (D = F - T)\n"
         "26 Non-Financial Dow 30 Tickers (2022–2026) | Strictly Anchored After SEC acceptance_datetime",
-        fontsize=12,
+        fontsize=11.8,
         fontweight="bold",
         color=navy,
         pad=14,
@@ -293,8 +299,11 @@ def _generate_charts(
     ax.spines["right"].set_visible(False)
     ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9)
 
-    # Embedded IC callout box
-    ic_lines = ["Spearman Rank IC (Divergence D vs. Excess Ret):"]
+    # Embedded IC callout box with explicit sign convention
+    ic_lines = [
+        "Spearman Rank IC (D = F - T vs. Excess Ret)",
+        "Negative IC = Higher Bearish Div. underperforms:",
+    ]
     for h in HORIZONS:
         st = ic_summary[("divergence_score", h)]
         if st["ic"] is not None:
@@ -308,14 +317,14 @@ def _generate_charts(
         transform=ax.transAxes,
         ha="right",
         va="top",
-        fontsize=8.3,
+        fontsize=8.2,
         family="monospace",
         bbox=dict(boxstyle="round,pad=0.5", facecolor="#F8FAFC", edgecolor=navy, linewidth=0.9),
         zorder=5,
     )
 
     ymin, ymax = ax.get_ylim()
-    ax.set_ylim(ymin - 0.8, ymax + 1.4)
+    ax.set_ylim(ymin - 0.8, ymax + 1.65)
     fig.tight_layout()
     chart1_path = charts_dir / "bucket_excess_returns.png"
     fig.savefig(chart1_path, dpi=300)
@@ -324,7 +333,7 @@ def _generate_charts(
     # -------------------------------------------------------------------------
     # CHART 2: Component Spearman Rank IC & Signal Regime Excess Returns
     # -------------------------------------------------------------------------
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.6), dpi=300)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.8), dpi=300)
 
     # Left panel: Component Spearman IC across horizons
     comp_specs = [
@@ -351,7 +360,12 @@ def _generate_charts(
     ax1.set_xticks(cx)
     ax1.set_xticklabels([lbl for _, lbl in comp_specs], fontsize=8.5, color="#1E293B")
     ax1.set_ylabel("Spearman Rank IC vs. Forward Excess Return", fontsize=9.5, fontweight="bold", color=navy)
-    ax1.set_title("Factor & Component Rank IC by Horizon", fontsize=11, fontweight="bold", color=navy)
+    ax1.set_title(
+        "Factor & Component Rank IC by Horizon\n(Expected IC < 0 for D = F - T, Accruals, MD&A Drift; > 0 for T)",
+        fontsize=10.2,
+        fontweight="bold",
+        color=navy,
+    )
     ax1.grid(axis="y", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
@@ -384,7 +398,7 @@ def _generate_charts(
     ax2.set_xticks(rx)
     ax2.set_xticklabels(short_reg, fontsize=8.0, color="#1E293B")
     ax2.set_ylabel("+63d Post-Filing Excess Return vs. SPY (%)", fontsize=9.5, fontweight="bold", color=navy)
-    ax2.set_title("Deterministic Signal Regime Performance (+63d)", fontsize=11, fontweight="bold", color=navy)
+    ax2.set_title("Deterministic Signal Regime Performance (+63d)\n(BULLISH: D <= -1 & T > 0 | BEARISH: D >= +1 & T < 0)", fontsize=10.2, fontweight="bold", color=navy)
     ax2.grid(axis="y", zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -445,7 +459,7 @@ def _generate_charts(
         color="#FCA5A5",
         alpha=0.35,
         interpolate=True,
-        label="Bearish Gap (F > T)",
+        label="Bearish Gap (D = F - T > 0)",
     )
     ax_top.fill_between(
         t_dates,
@@ -455,7 +469,7 @@ def _generate_charts(
         color="#86EFAC",
         alpha=0.35,
         interpolate=True,
-        label="Bullish Gap (T > F)",
+        label="Bullish Gap (D = F - T < 0)",
     )
     ax_top.axhline(0.0, color="#64748B", linewidth=0.9, linestyle="--")
 
@@ -469,8 +483,8 @@ def _generate_charts(
 
     ax_top.set_ylabel("Point-in-Time Z-Score", fontsize=10, fontweight="bold", color=navy)
     ax_top.set_title(
-        f"Case Study: {chosen_ticker} — Fundamentals vs. Management Tone Divergence & Post-Filing Market Reaction",
-        fontsize=12,
+        f"Case Study: {chosen_ticker} — Fundamentals (F) vs. Management Tone (T) Divergence (D = F - T) & Market Reaction",
+        fontsize=11.8,
         fontweight="bold",
         color=navy,
         pad=10,
@@ -833,7 +847,7 @@ def evaluate_post_filing_returns(
                 parts.append(f"+{h:2d}d: IC={st['ic']:+.4f} (t={st['t_stat']:+.2f}, p={st['p_value']:.3f}, n={st['n']})")
         print(f"  {label:<40s} | " + " | ".join(parts))
 
-    print("\nDivergence Quintile Mean / Median Forward Excess Returns vs. SPY:")
+    print("\nDivergence Quintile Mean / Median Forward Excess Returns vs. SPY (D = F - T: Q1_BULLISH [T > F] -> Q5_BEARISH [F > T]):")
     for q_label in QUINTILE_LABELS:
         sub = eval_df[eval_df["divergence_bucket"] == q_label]
         parts = []
@@ -843,7 +857,7 @@ def evaluate_post_filing_returns(
                 parts.append(f"+{h:2d}d: mean={v.mean()*100:+.2f}% / med={v.median()*100:+.2f}% (n={len(v)})")
         print(f"  {q_label:<12s} | " + " | ".join(parts))
 
-    print("\nLong-Short Spread (Q1_BULLISH - Q5_BEARISH):")
+    print("\nLong-Short Spread (Q1_BULLISH - Q5_BEARISH; Long Bullish - Short Bearish):")
     for h in HORIZONS:
         ls = ls_summary[h]
         if ls["mean"] is not None:

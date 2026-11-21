@@ -612,3 +612,99 @@ def test_v2_excel_workbook_and_charts_contract():
         p = DEFAULT_CHARTS_DIR / fname
         assert p.is_file() and p.stat().st_size > 20_000, f"Chart missing or too small: {p}"
         assert p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_divergence_sign_and_quintile_consistency():
+    """Verify 100% consistency of D = F - T across regimes, quintiles, live DB, and Excel headers."""
+    import pandas as pd
+
+    # 1) Deterministic unit invariants on D = F - T
+    f_bear, t_bear = 1.25, -0.75
+    d_bear = f_bear - t_bear
+    assert d_bear == pytest.approx(2.0)
+    assert signals_mod.classify_divergence_regime(f_bear, t_bear, d_bear) == "BEARISH_DIVERGENCE"
+
+    f_bull, t_bull = -0.80, 0.90
+    d_bull = f_bull - t_bull
+    assert d_bull == pytest.approx(-1.70)
+    assert signals_mod.classify_divergence_regime(f_bull, t_bull, d_bull) == "BULLISH_DIVERGENCE"
+
+    # Ascending D = F - T maps lowest D (T > F) -> Q1_BULLISH and highest D (F > T) -> Q5_BEARISH
+    synth_d = pd.Series([-2.2, -1.4, -0.5, -0.2, 0.0, 0.1, 0.6, 0.9, 1.5, 2.4])
+    synth_q = returns_mod.assign_divergence_quintiles(synth_d)
+    assert list(synth_q.iloc[:2]) == ["Q1_BULLISH", "Q1_BULLISH"]
+    assert list(synth_q.iloc[-2:]) == ["Q5_BEARISH", "Q5_BEARISH"]
+
+    # 2) Live SQLite DB invariants (filtered to latest successful run_id)
+    if DEFAULT_DB_PATH.is_file():
+        conn = get_db_connection(DEFAULT_DB_PATH)
+        run_row = conn.execute(
+            "SELECT run_id FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC LIMIT 1"
+        ).fetchone()
+        assert run_row is not None
+        run_id = run_row["run_id"]
+
+        sig_rows = conn.execute(
+            """
+            SELECT fundamentals_score, tone_score, divergence_score, divergence_regime
+            FROM divergence_signals
+            WHERE run_id = ? AND divergence_score IS NOT NULL
+            """,
+            (run_id,),
+        ).fetchall()
+        assert len(sig_rows) >= 300
+        for r in sig_rows:
+            assert r["divergence_score"] == pytest.approx(r["fundamentals_score"] - r["tone_score"], abs=1e-12)
+            if r["divergence_regime"] == "BEARISH_DIVERGENCE":
+                assert r["divergence_score"] >= 1.0 - 1e-12 and r["tone_score"] < 0.0
+            elif r["divergence_regime"] == "BULLISH_DIVERGENCE":
+                assert r["divergence_score"] <= -1.0 + 1e-12 and r["tone_score"] > 0.0
+
+        # Monotonic ascending D = F - T across return_evaluations quintiles
+        q_stats = {
+            r["divergence_bucket"]: dict(r)
+            for r in conn.execute(
+                """
+                SELECT divergence_bucket,
+                       COUNT(*) AS n,
+                       MIN(divergence_score) AS min_d,
+                       MAX(divergence_score) AS max_d,
+                       AVG(divergence_score) AS avg_d,
+                       AVG(fundamentals_score) AS avg_f,
+                       AVG(tone_score) AS avg_t
+                FROM return_evaluations
+                WHERE run_id = ?
+                GROUP BY divergence_bucket
+                """,
+                (run_id,),
+            ).fetchall()
+        }
+        conn.close()
+
+        ordered_qs = ["Q1_BULLISH", "Q2", "Q3_MID", "Q4", "Q5_BEARISH"]
+        assert set(ordered_qs).issubset(q_stats.keys())
+        avgs = [q_stats[q]["avg_d"] for q in ordered_qs]
+        assert avgs == sorted(avgs) and len(set(avgs)) == 5
+        assert q_stats["Q1_BULLISH"]["max_d"] < 0.0
+        assert q_stats["Q1_BULLISH"]["avg_t"] > q_stats["Q1_BULLISH"]["avg_f"]
+        assert q_stats["Q5_BEARISH"]["min_d"] > 0.0
+        assert q_stats["Q5_BEARISH"]["avg_f"] > q_stats["Q5_BEARISH"]["avg_t"]
+
+    # 3) Live Excel workbook header & methodology sign consistency
+    if DEFAULT_REPORT_PATH.is_file():
+        wb = openpyxl.load_workbook(DEFAULT_REPORT_PATH, data_only=False)
+        assert "Divergence Score (D=F-T)" in [c.value for c in wb["Divergence_Rankings"][1]]
+        assert "Divergence Score (D=F-T)" in [c.value for c in wb["Time_Series_History"][1]]
+
+        exec_vals = [str(v) for row in wb["Executive_Summary"].iter_rows(values_only=True) for v in row if v is not None]
+        assert any("D-Score (F-T)" in v for v in exec_vals)
+        assert any("Avg D-Score (F-T, All)" in v for v in exec_vals)
+
+        emp_vals = [str(v) for row in wb["Empirical_Validation"].iter_rows(values_only=True) for v in row if v is not None]
+        assert any("D-Score (F-T)" in v for v in emp_vals)
+        assert any("Q1_BULLISH = Lowest D [T > F] -> Q5_BEARISH = Highest D [F > T]" in v for v in emp_vals)
+
+        meth_vals = [str(v) for row in wb["Methodology_&_Audit"].iter_rows(values_only=True) for v in row if v is not None]
+        assert any("Divergence Sign Convention (D = F - T)" in v for v in meth_vals)
+        assert any("Quintile & Spread Sign Mapping" in v for v in meth_vals)
+

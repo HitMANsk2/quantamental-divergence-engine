@@ -595,9 +595,13 @@ def build_excel_report(
 
     # Section B: Divergence Quintile Buckets + Long-Short Spread
     cur_r += 2
-    ws_emp.cell(cur_r, 1, "Section B: Divergence Quintile Bucket & Long-Short Spread Excess Returns vs. SPY").font = SUBHEADER_FONT
+    ws_emp.cell(
+        cur_r,
+        1,
+        "Section B: Divergence Quintile Buckets (D = F - T: Q1_BULLISH = Lowest D [T > F] -> Q5_BEARISH = Highest D [F > T]) & Long-Short Spread",
+    ).font = SUBHEADER_FONT
     ws_emp.cell(cur_r, 1).fill = SECTION_FILL
-    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=10)
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=12)
 
     q_hdrs = ["Bucket / Spread", "Horizon (d)", "N Obs", "Mean Excess Ret", "Median Excess Ret", "Hit Rate (% > 0)", "Welch t-Stat", "p-Value"]
     cur_r += 1
@@ -653,7 +657,7 @@ def build_excel_report(
 
     ev_hdrs = [
         "Ticker", "Form", "Period End", "Filing Date", "Acceptance (ET)",
-        "Entry Rule", "Entry Date", "F-Score", "T-Score", "D-Score", "Regime", "Quintile",
+        "Entry Rule", "Entry Date", "F-Score", "T-Score", "D-Score (F-T)", "Regime", "Quintile",
         "Stock +5d", "Excess +5d", "Stock +21d", "Excess +21d", "Stock +63d", "Excess +63d",
     ]
     cur_r += 1
@@ -937,7 +941,7 @@ def build_excel_report(
     ws_exec["D4"].fill = SECTION_FILL
     ws_exec.merge_cells("D4:H4")
 
-    kpi_headers = ["Divergence Regime", "Latest Tickers", "All Historical Filings", "Avg D-Score (All)", "Avg MD&A Cosine Sim"]
+    kpi_headers = ["Divergence Regime", "Latest Tickers", "All Historical Filings", "Avg D-Score (F-T, All)", "Avg MD&A Cosine Sim"]
     for idx_k, kh in enumerate(kpi_headers, start=4):
         c = ws_exec.cell(row=5, column=idx_k, value=kh)
         c.font = HEADER_FONT
@@ -1038,12 +1042,12 @@ def build_excel_report(
         key=lambda x: x["mda_tfidf_cosine_sim"],
     )[:10]
 
-    next_r = _write_exec_table(14, "Top 10 Bearish Divergences Across Universe (Headline Strength vs. Cautionary Tone/Drift)", top_bearish)
-    next_r = _write_exec_table(next_r, "Top 10 Bullish Divergences Across Universe (Weak Headline Numbers vs. Stabilizing Tone)", top_bullish)
+    next_r = _write_exec_table(14, "Top 10 Bearish Divergences Across Universe (D = F - T > 0: Headline Strength vs. Cautionary Tone/Drift)", top_bearish)
+    next_r = _write_exec_table(next_r, "Top 10 Bullish Divergences Across Universe (D = F - T < 0: Weak Headline Numbers vs. Stabilizing Tone)", top_bullish)
     _write_exec_table(next_r, "Top 10 Largest MD&A Disclosure Rewrites (Lowest Point-in-Time TF-IDF Cosine Similarity)", top_drift)
 
     ws_exec.freeze_panes = "A4"
-    _auto_fit_columns(ws_exec, max_width=36, fixed_widths={1: 26, 2: 46, 4: 24, 5: 16, 6: 20, 7: 18, 8: 20})
+    _auto_fit_columns(ws_exec, max_width=36, fixed_widths={1: 26, 2: 46, 4: 24, 5: 16, 6: 20, 7: 22, 8: 20})
 
     # =========================================================================
     # TAB 8: Methodology_&_Audit (Methodology + Data QA Gate + Exceptions)
@@ -1056,6 +1060,8 @@ def build_excel_report(
     meth_rows = [
         ("Universe & Exclusions", f"26 non-financial Dow 30 tickers (25 current non-financial Dow 30 + INTC through Nov 2024). Explicitly excluded Financials/Banks/Insurers: {', '.join(EXCLUDED_FINANCIAL_DOW_TICKERS)}."),
         ("Zero Black-Box ML/LLM", "100% deterministic closed-form scoring: SRAF Loughran-McDonald dictionary counts + PiT TF-IDF cosine similarity + XBRL GAAP accounting ratios."),
+        ("Divergence Sign Convention (D = F - T)", "D = Fundamentals Score (F) - Management Tone & Stability Score (T). Positive D (F > T; BEARISH_DIVERGENCE when D >= +1.00 and T < 0) flags strong backward-looking financials outpacing deteriorating or heavily rewritten narrative. Negative D (T > F; BULLISH_DIVERGENCE when D <= -1.00 and T > 0) flags weak financials paired with stabilizing/improving narrative."),
+        ("Quintile & Spread Sign Mapping", "Ascending cross-sectional quintiles on D = F - T: Q1_BULLISH (lowest/most negative D; T > F) -> Q3_MID (neutral) -> Q5_BEARISH (highest/most positive D; F > T). Long-Short spread = Q1_BULLISH - Q5_BEARISH (Long Bullish Divergence, Short Bearish Divergence). Expected Spearman Rank IC of D = F - T vs. forward excess returns is NEGATIVE."),
         ("Average-Assets Accrual Ratio", "Sloan (1996) Accrual Ratio = (Net Income - Discrete OCF) / Avg Total Assets, where Avg Total Assets = 0.5 * (Beginning Assets + Ending Assets) resolved strictly point-in-time."),
         ("Expanding PiT 5/95 Winsorization", "Before z-scoring every sub-factor at filing_date = t, the expanding reference pool (strictly filing_date <= t) and target value are clipped to [P05, P95] computed exclusively on <= t observations, then MAD-standardized and clipped to [-3, +3]."),
         ("YTD Cash Flow Standardization", "10-Q Q1 = 3M YTD direct; Q2 discrete = YTD_Q2 - prior PiT same-FY YTD_Q1; Q3 discrete = YTD_Q3 - prior PiT same-FY YTD_Q2; 10-K = Full-Year direct (Q4 derived FY - YTD_Q3 for audit)."),
@@ -1081,7 +1087,7 @@ def build_excel_report(
         c2.font = BODY_FONT
         c2.border = CELL_BORDER
         c2.alignment = Alignment(vertical="center", wrap_text=True)
-        ws_meth.row_dimensions[cur_r].height = 28 if len(desc) > 130 else 20
+        ws_meth.row_dimensions[cur_r].height = 42 if len(desc) > 220 else (28 if len(desc) > 130 else 20)
         cur_r += 1
 
     # Section 2: Data QA Gate Coverage Audit Table
