@@ -1,10 +1,10 @@
--- SQLite Point-in-Time Schema for Automated Earnings & Management Tone Divergence Engine
+-- SQLite Point-in-Time Schema (v2) for Automated Earnings & Management Tone Divergence Engine
 -- Engine: SQLite 3 (WAL mode + Foreign Keys enabled by caller)
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
--- 1. Tracked US Equity Issuers
+-- 1. Tracked US Equity Issuers (v2: 26 non-financial Dow 30 universe; excludes AXP, GS, JPM, TRV, V)
 CREATE TABLE IF NOT EXISTS companies (
     cik                 TEXT PRIMARY KEY,          -- Zero-padded 10-digit SEC CIK (e.g., '0000320193')
     ticker              TEXT NOT NULL,
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS filings (
     is_amendment        INTEGER NOT NULL DEFAULT 0 CHECK (is_amendment IN (0, 1)),
     period_end_date     TEXT NOT NULL,             -- ISO-8601 YYYY-MM-DD (fiscal period end)
     filing_date         TEXT NOT NULL,             -- ISO-8601 YYYY-MM-DD (SEC filing / public availability date)
-    acceptance_datetime TEXT,                      -- ISO-8601 UTC timestamp if available
+    acceptance_datetime TEXT,                      -- Exact timezone-aware SEC SGML acceptance timestamp
     fiscal_year         INTEGER NOT NULL,
     fiscal_period       TEXT NOT NULL CHECK (fiscal_period IN ('Q1', 'Q2', 'Q3', 'Q4', 'FY')),
     filing_lag_days     INTEGER NOT NULL,
@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     notes                   TEXT
 );
 
--- 8. Composite Quantamental Divergence Signals
+-- 8. Composite Quantamental Divergence Signals (v2: Average-Assets Accrual Ratio + PiT 5/95 Winsorization)
 CREATE TABLE IF NOT EXISTS divergence_signals (
     signal_id               INTEGER PRIMARY KEY AUTOINCREMENT,
     accession_number        TEXT NOT NULL REFERENCES filings(accession_number) ON DELETE CASCADE,
@@ -163,10 +163,12 @@ CREATE TABLE IF NOT EXISTS divergence_signals (
     op_margin_delta         REAL,
     roa_delta               REAL,
     eps_yoy                 REAL,
-    cash_quality            REAL,
+    avg_total_assets        REAL,                  -- Average of beginning & ending Total Assets (strict PiT)
+    accrual_ratio           REAL,                  -- (Net Income - OCF) / Avg Total Assets (Sloan, 1996)
+    cash_quality            REAL,                  -- (OCF - Net Income) / Avg Total Assets (or Ending Assets fallback)
     fcf_margin              REAL,
     cfo_discrete            REAL,
-    cfo_basis               TEXT,                  -- 'FY_DIRECT', 'Q1_YTD', 'Q2_YTD_DIFF', 'Q3_YTD_DIFF', 'PRIOR_PIT_DIFF'
+    cfo_basis               TEXT,                  -- 'FY_DIRECT', 'Q1_YTD', 'Q2_YTD_DIFF', 'Q3_YTD_DIFF'
     mda_net_tone            REAL,
     mda_net_tone_delta      REAL,
     mda_neg_pct             REAL,
@@ -178,6 +180,7 @@ CREATE TABLE IF NOT EXISTS divergence_signals (
     rf_tfidf_cosine_sim     REAL,
     rf_disclosure_drift     REAL,
     rf_fallback_used        INTEGER NOT NULL DEFAULT 0 CHECK (rf_fallback_used IN (0, 1)),
+    winsor_p05_p95_applied  INTEGER NOT NULL DEFAULT 1 CHECK (winsor_p05_p95_applied IN (0, 1)),
     fundamentals_score      REAL,
     tone_score              REAL,
     divergence_score        REAL,
@@ -190,3 +193,82 @@ CREATE TABLE IF NOT EXISTS divergence_signals (
 
 CREATE INDEX IF NOT EXISTS idx_signals_pit_regime
     ON divergence_signals(filing_date, divergence_regime, divergence_score);
+
+-- 9. Post-Filing Forward Excess Return Evaluations (v2: strictly anchored after acceptance_datetime)
+CREATE TABLE IF NOT EXISTS return_evaluations (
+    accession_number        TEXT PRIMARY KEY REFERENCES filings(accession_number) ON DELETE CASCADE,
+    run_id                  TEXT NOT NULL REFERENCES pipeline_runs(run_id),
+    ticker                  TEXT NOT NULL,
+    form_type               TEXT NOT NULL,
+    period_end_date         TEXT NOT NULL,
+    filing_date             TEXT NOT NULL,
+    acceptance_datetime     TEXT,
+    acceptance_et           TEXT,
+    entry_rule              TEXT NOT NULL,
+    entry_date              TEXT NOT NULL,
+    fundamentals_score      REAL,
+    tone_score              REAL,
+    divergence_score        REAL,
+    divergence_regime       TEXT,
+    divergence_bucket       TEXT,                  -- Q1_BULLISH .. Q5_BEARISH
+    stock_ret_5d            REAL,
+    spy_ret_5d              REAL,
+    excess_ret_5d           REAL,
+    exit_date_5d            TEXT,
+    stock_ret_21d           REAL,
+    spy_ret_21d             REAL,
+    excess_ret_21d          REAL,
+    exit_date_21d           TEXT,
+    stock_ret_63d           REAL,
+    spy_ret_63d             REAL,
+    excess_ret_63d          REAL,
+    exit_date_63d           TEXT,
+    computed_at             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_returns_ticker_entry
+    ON return_evaluations(ticker, entry_date);
+
+-- 10. Empirical Validation Summary Metrics (Spearman Rank IC, t-stats, Bucket Excess Returns)
+CREATE TABLE IF NOT EXISTS validation_summary (
+    summary_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id                  TEXT NOT NULL REFERENCES pipeline_runs(run_id),
+    metric_group            TEXT NOT NULL,         -- 'RANK_IC', 'QUINTILE_BUCKET', 'REGIME_BUCKET', 'LONG_SHORT_SPREAD'
+    label                   TEXT NOT NULL,
+    horizon_days            INTEGER NOT NULL,      -- 5, 21, 63
+    n_obs                   INTEGER NOT NULL,
+    spearman_ic             REAL,
+    t_stat                  REAL,
+    p_value                 REAL,
+    mean_excess_ret         REAL,
+    median_excess_ret       REAL,
+    hit_rate_pos            REAL,
+    notes                   TEXT,
+    computed_at             TEXT NOT NULL
+);
+
+-- 11. Data QA Gate Coverage Audit (Zero Silent Drops)
+CREATE TABLE IF NOT EXISTS qa_coverage_audit (
+    ticker                  TEXT PRIMARY KEY,      -- Ticker symbol or 'UNIVERSE_TOTAL'
+    filings_discovered      INTEGER NOT NULL,
+    filings_ingested        INTEGER NOT NULL,
+    parse_ok_count          INTEGER NOT NULL,
+    parse_partial_count     INTEGER NOT NULL,
+    parse_error_count       INTEGER NOT NULL,
+    xbrl_rev_pct            REAL NOT NULL,
+    xbrl_opinc_pct          REAL NOT NULL,
+    xbrl_ni_pct             REAL NOT NULL,
+    xbrl_cfo_discrete_pct   REAL NOT NULL,
+    xbrl_assets_pct         REAL NOT NULL,
+    xbrl_accrual_pct        REAL NOT NULL,
+    mda_ok_pct              REAL NOT NULL,
+    rf_ok_count             INTEGER NOT NULL,
+    rf_missing_count        INTEGER NOT NULL,
+    rf_no_change_count      INTEGER NOT NULL,
+    rf_too_short_count      INTEGER NOT NULL,
+    rf_fallback_signals     INTEGER NOT NULL,
+    signals_scored          INTEGER NOT NULL,
+    signals_baseline_unscored INTEGER NOT NULL,
+    signals_skipped_other   INTEGER NOT NULL,
+    updated_at              TEXT NOT NULL
+);

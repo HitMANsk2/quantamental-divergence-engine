@@ -232,7 +232,10 @@ data/
 *.sqlite-wal
 *.sqlite-shm
 
-# Keep generated verified Excel report tracked
+# Keep generated verified Excel report and empirical charts tracked
 !outputs/
 !outputs/divergence_report.xlsx
+!outputs/charts/
+!outputs/charts/*.png
+
 

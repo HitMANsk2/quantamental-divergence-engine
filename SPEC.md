@@ -1,15 +1,16 @@
 # Technical & Quantitative Specification: Automated Earnings & Management Tone Divergence Engine
 
 **Repository:** `HitMANsk2/quantamental-divergence-engine`  
-**Status:** Specification Draft (v1.0) — Pre-Implementation  
-**Universe:** US Equities (SEC EDGAR Domestic Filers: Forms `10-K` and `10-Q`)  
-**Data Cost:** \$0 (100% Free SEC EDGAR via `edgartools` + Open Academic SRAF Lexicon)
+**Status:** v2.0 Institutional Research Specification (Implemented & Verified)  
+**Universe:** 26 Non-Financial Dow 30 US Equities (`AAPL`, `AMGN`, `AMZN`, `BA`, `CAT`, `CRM`, `CSCO`, `CVX`, `DIS`, `HD`, `HON`, `IBM`, `INTC`, `JNJ`, `KO`, `MCD`, `MMM`, `MRK`, `MSFT`, `NKE`, `NVDA`, `PG`, `SHW`, `UNH`, `VZ`, `WMT`), backfilled from `2022-01-01`  
+**Explicitly Excluded Financials (5 Dow 30 Members):** `AXP`, `GS`, `JPM`, `TRV`, `V` — excluded due to structurally non-comparable balance-sheet leverage, net-interest-income, and operating-cash-flow accounting (see Section 3.2)  
+**Data Cost:** \$0 (100% Free SEC EDGAR via `edgartools` + Open Academic SRAF Lexicon + `yfinance` Adjusted Closes vs. `SPY`)
 
 ---
 
 ## 1. Executive Summary & Core Thesis
 
-The **Automated Earnings & Management Tone Divergence Engine** is a deterministic, auditable, point-in-time quantamental research pipeline for US equities. It ingests SEC EDGAR `10-K` and `10-Q` filings via `edgartools`, extracts standardized XBRL financial fundamentals alongside narrative disclosures (MD&A and Risk Factors), quantifies management tone and disclosure rewrites using transparent lexical and vector-space statistics, stores all intermediate artifacts in SQLite, and produces an institutional-grade multi-tab Excel workbook.
+The **Automated Earnings & Management Tone Divergence Engine** is a deterministic, auditable, point-in-time quantamental research pipeline for US equities. It ingests SEC EDGAR `10-K` and `10-Q` filings via `edgartools`, extracts standardized XBRL financial fundamentals alongside narrative disclosures (MD&A and Risk Factors), quantifies management tone and disclosure rewrites using transparent lexical and vector-space statistics, enforces expanding point-in-time winsorization before robust z-scoring, validates signals against strictly look-ahead-free post-filing excess returns vs. `SPY`, stores all intermediate artifacts in SQLite, and produces an institutional-grade 8-tab Excel workbook and publication-ready charts.
 
 ### Quantamental Divergence Thesis
 Reported GAAP numbers and management narrative frequently diverge at fundamental inflection points:
@@ -18,11 +19,11 @@ Reported GAAP numbers and management narrative frequently diverge at fundamental
 - **Bullish Divergence ("Headline Weakness, Narrative Stabilization"):** Depressed or decelerating backward-looking financial metrics accompanied by stabilizing or improving management tone and low adverse disclosure drift.
 
 ### Hard Architectural Invariants
-1. **100% Free Data Stack:** Exclusively uses free SEC EDGAR public filings via `edgartools` and the freely distributed University of Notre Dame SRAF Loughran-McDonald Master Dictionary CSV. No paid market data feeds, API keys, or commercial NLP services.
-2. **Strict Point-in-Time (PiT) Integrity:** Every filing, XBRL fact, tone score, similarity pair, and divergence signal tracks both `period_end_date` and `filing_date`. No future information (including restated comparative XBRL figures or future corpus IDF document frequencies) may ever leak backward across a `filing_date` boundary.
+1. **100% Free Data Stack:** Exclusively uses free SEC EDGAR public filings via `edgartools`, the freely distributed University of Notre Dame SRAF Loughran-McDonald Master Dictionary CSV, and free daily adjusted closes (`yfinance`) for post-filing empirical return evaluation vs. `SPY`. No paid market data feeds, API keys, or commercial NLP services.
+2. **Strict Point-in-Time (PiT) Integrity:** Every filing, XBRL fact, tone score, similarity pair, and divergence signal tracks `period_end_date`, `filing_date`, and exact SEC SGML `acceptance_datetime`. No future information (restated comparative XBRL figures, future corpus IDF document frequencies, future winsorization percentiles, or pre-acceptance intraday prices) may ever leak backward across a filing boundary.
 3. **Zero Black-Box ML / LLM Scoring:** Strictly prohibited from using LLMs, neural embeddings, fine-tuned transformers (e.g., FinBERT), or opaque trained classifiers. Every number in the output report must be deterministically reproducible from raw text, XBRL tags, and closed-form mathematical formulas.
-4. **Local-First Persistence & Auditability:** All raw metadata, extracted sections, XBRL facts, dictionary counts, similarity pairs, and composite scores persist in a single-file SQLite database with full lineage back to SEC `accession_number`.
-5. **Analyst-Ready Deliverable:** Outputs a formatted, multi-tab Excel (`.xlsx`) research workbook enabling immediate sorting, screening, and line-item auditability without running Python.
+4. **Local-First Persistence & Zero Silent Drops:** All metadata, extracted sections, XBRL facts, dictionary counts, similarity pairs, composite scores, post-filing return evaluations, and a full **Data QA Gate Coverage Audit** persist in SQLite (`data/edgar_divergence.db`) with full lineage back to SEC `accession_number`.
+5. **Analyst-Ready Deliverables:** Outputs a formatted 8-tab Excel research workbook (`outputs/divergence_report.xlsx`) including an `Empirical_Validation` tab plus publication-grade matplotlib charts (`outputs/charts/*.png`).
 
 ---
 
@@ -69,12 +70,16 @@ SEC EDGAR requires an identifying `User-Agent` header in the format `FirstName L
 - **Rate Limiting:** SEC permits at most 10 requests/second. The engine enforces a conservative configurable ceiling (default `<= 8 req/sec`) plus exponential backoff with jitter on HTTP `429` or `5xx` responses.
 - **Caching & Idempotency:** Already-ingested `accession_number` records with `parse_status = 'OK'` are skipped on incremental runs unless `--force-refresh` is passed.
 
-### 3.2 Filing Scope & Amendment Handling
+### 3.2 Universe, Financial-Sector Exclusions & Amendment Handling
+- **v2 Research Universe (26 Non-Financial Dow 30 Constituents, `2022-01-01` onward):**
+  - Includes all 25 current non-financial Dow 30 members (`AAPL`, `AMGN`, `AMZN`, `BA`, `CAT`, `CRM`, `CSCO`, `CVX`, `DIS`, `HD`, `HON`, `IBM`, `JNJ`, `KO`, `MCD`, `MMM`, `MRK`, `MSFT`, `NKE`, `NVDA`, `PG`, `SHW`, `UNH`, `VZ`, `WMT`) plus `INTC` (Dow 30 member through Nov 2024 when replaced by `NVDA`, retained across the 2022–2026 backfill window).
+  - **Explicitly Excluded Dow 30 Financials / Banks / Insurers (`AXP`, `GS`, `JPM`, `TRV`, `V`):** Excluded by design and enforced via an ingestion guardrail (`EXCLUDED_FINANCIAL_DOW_TICKERS`). Banks, investment banks, P&C insurers, and payment/credit issuers exhibit structurally non-comparable GAAP statements (net interest income instead of gross profit, regulatory balance-sheet assets, and working-capital/loan-book operating cash flows that invalidate Sloan accrual ratios).
+  - **Survivorship Note:** `DOW` and `WBA` exited the Dow 30 during 2024 and are not backfilled here; empirical return results explicitly disclose this survivorship caveat.
 - **Included Base Forms:** `10-K` (annual) and `10-Q` (quarterly) for US domestic issuers.
 - **Amendments (`10-K/A`, `10-Q/A`):**
   - By default (`include_amendments = false`), amendments are excluded from the primary comparable time series because `10-K/A` filings frequently contain only Part III governance disclosures or narrow restatement exhibits rather than full MD&A/Risk Factors.
   - If ingested for completeness in future extensions, amendments MUST be stored as distinct rows (`accession_number`, `is_amendment = 1`, own `filing_date`) and NEVER overwrite the original filing row.
-- **Foreign Private Issuers (`20-F`, `6-K`, `40-F`):** Out of scope for v1 to maintain strict US-GAAP XBRL and Item 7 / Item 1A comparability.
+- **Foreign Private Issuers (`20-F`, `6-K`, `40-F`):** Out of scope to maintain strict US-GAAP XBRL and Item 7 / Item 1A comparability.
 
 ### 3.3 Section Mapping Across 10-K and 10-Q
 `edgartools` parses `10-K` and `10-Q` filings into structured `TenK` and `TenQ` objects whose item numbering differs by form type:
@@ -154,10 +159,10 @@ For every filing $i$ paired with its prior comparable period $i-1$ (same quarter
    To avoid division-by-near-zero explosions when prior EPS/Net Income is negative or tiny, earnings momentum is scaled by prior-period Total Assets (change in Return on Assets, $\Delta \text{ROA}$):
    $$\Delta \text{ROA}_i = \frac{\text{NetIncome}_i}{\text{TotalAssets}_i} - \frac{\text{NetIncome}_{i-1}}{\text{TotalAssets}_{i-1}}$$
    *(Raw YoY Diluted EPS growth is also stored and displayed in Excel for analyst reference, with `NULL` when prior EPS $\le 0$.)*
-4. **Cash Flow / Accruals Quality ($\text{CashQuality}_i$):**
-   Sloan-style operating accruals scaled by Total Assets (inverted so higher = better cash backing):
-   $$\text{CashQuality}_i = \frac{\text{CFO}_i - \text{NetIncome}_i}{\text{TotalAssets}_i}$$
-   *(And Free Cash Flow Margin $\text{FCF}_i / \text{Revenue}_i$, where $\text{FCF}_i = \text{CFO}_i - |\text{CapEx}_i|$, is tracked as a diagnostic column in Excel.)*
+4. **Average-Total-Assets-Scaled Accrual Ratio & Cash Flow Quality (Sloan, 1996):**
+   Let $\text{AvgTotalAssets}_i = \frac{1}{2}(A_{i, \text{beg}} + A_{i, \text{end}})$, where $A_{i, \text{beg}}$ is strictly resolved point-in-time from the prior comparative FY-end balance sheet (`10-K`) or immediately preceding PiT quarter's balance sheet (`10-Q`, fallback to same-filing comparative balance sheet):
+   $$\text{AccrualRatio}_i = \frac{\text{NetIncome}_i - \text{CFO}_i}{\text{AvgTotalAssets}_i}, \qquad \text{CashQuality}_i = -\text{AccrualRatio}_i = \frac{\text{CFO}_i - \text{NetIncome}_i}{\text{AvgTotalAssets}_i}$$
+   Higher `AccrualRatio` signals paper/accrual-heavy earnings with weaker cash backing (enters Fundamentals Pillar with sign `-1.0`). Free Cash Flow Margin $\text{FCF}_i / \text{Revenue}_i$, where $\text{FCF}_i = \text{CFO}_i - |\text{CapEx}_i|$, is also stored for auditability.
 
 ---
 
@@ -277,15 +282,18 @@ This gives portfolio managers and analysts immediate lexical transparency into *
 
 All sub-factors are combined deterministically with zero fitted ML parameters.
 
-### 8.1 Point-in-Time Robust Normalization
-To combine metrics of different scales (e.g., Revenue YoY %, Margin bps, Tone ratios, Disclosure Drift) without sensitivity to extreme outliers or future data:
+### 8.1 Expanding Point-in-Time Winsorization & Robust Normalization (v2)
+To combine metrics of different scales (e.g., Revenue YoY %, Margin bps, Accrual Ratio, Tone deltas, Disclosure Drift) without sensitivity to extreme outliers or future data:
 
-For each raw feature $x_i$ evaluated for a filing at `filing_date = t`, compute a **Point-in-Time Robust Z-Score** against the reference distribution $\mathcal{R}_t$ of all comparable observations in the database with `filing_date <= t` (matching `form_type` where appropriate):
+For each raw feature $x_i$ evaluated for a filing at `filing_date = t`, let $\mathcal{R}_t$ be the expanding reference pool of all comparable observations in the database with **`filing_date <= t`** (strictly zero future leakage):
 
-$$z(x_i) = \text{clip}\left(\frac{x_i - \text{median}(\mathcal{R}_t)}{1.4826 \cdot \text{MAD}(\mathcal{R}_t)},\; -3.0,\; +3.0\right)$$
+1. **Expanding Point-in-Time 5th/95th Winsorization:**
+   Compute the empirical 5th and 95th percentiles $q_{0.05}(\mathcal{R}_t)$ and $q_{0.95}(\mathcal{R}_t)$ strictly on $\mathcal{R}_t$. Clip both the reference distribution $\tilde{\mathcal{R}}_t = \text{clip}(\mathcal{R}_t, q_{0.05}, q_{0.95})$ and the target observation $\tilde{x}_i = \text{clip}(x_i, q_{0.05}, q_{0.95})$.
+2. **Clipped MAD Robust Z-Score:**
+   $$z(x_i) = \text{clip}\left(\frac{\tilde{x}_i - \text{median}(\tilde{\mathcal{R}}_t)}{1.4826 \cdot \text{MAD}(\tilde{\mathcal{R}}_t)},\; -3.0,\; +3.0\right)$$
 
-where $\text{MAD}(\mathcal{R}_t) = \text{median}(|x - \text{median}(\mathcal{R}_t)|)$.
-- **Degenerate Scale Fallback:** If $\text{MAD}(\mathcal{R}_t) == 0$, fall back to sample standard deviation $\sigma(\mathcal{R}_t)$; if still $0$ or $|\mathcal{R}_t| < 5$, set $z(x_i) = 0$ and record `INSUFFICIENT_NORM_SAMPLE` in `data_quality_flags`.
+where $\text{MAD}(\tilde{\mathcal{R}}_t) = \text{median}(|\tilde{x} - \text{median}(\tilde{\mathcal{R}}_t)|)$.
+- **Degenerate Scale Fallback:** If $\text{MAD}(\tilde{\mathcal{R}}_t) == 0$, fall back to sample standard deviation $\sigma(\tilde{\mathcal{R}}_t)$; if still $0$ or $|\mathcal{R}_t| < 5$, set $z(x_i) = 0$ and record `INSUFFICIENT_NORM_SAMPLE` in `data_quality_flags`.
 - **Missing Sub-Metric Handling:** If a sub-metric is `NULL` (e.g., `10-Q` Risk Factors marked `NO_MATERIAL_CHANGE`), exclude it and deterministically renormalize remaining weights within that pillar so total active weight sums to `1.0` (requiring at least 50% of base pillar weight to be present; otherwise set pillar score to `NULL` and regime to `INSUFFICIENT_DATA`).
 
 ### 8.2 Pillar 1: Fundamentals Score ($F_i$)
@@ -296,9 +304,9 @@ Measures quantitative earnings and cash-flow health (higher = stronger fundament
 | $\Delta \text{Rev}_i$ (Revenue YoY) | Higher is stronger (`+`) | `0.30` | Top-line demand momentum |
 | $\Delta \text{OpM}_i$ (Operating Margin $\Delta$ YoY) | Higher is stronger (`+`) | `0.25` | Operating leverage & pricing power |
 | $\Delta \text{ROA}_i$ (Net Income / Assets $\Delta$ YoY) | Higher is stronger (`+`) | `0.25` | Bottom-line profitability change without near-zero EPS blowups |
-| $\text{CashQuality}_i$ ($(\text{CFO} - \text{NI}) / \text{Assets}$) | Higher is stronger (`+`) | `0.20` | Cash-backing of earnings / Sloan accruals check |
+| $-\text{AccrualRatio}_i$ ($-(\text{NI} - \text{CFO}) / \text{AvgTotalAssets}$) | Lower accruals / higher cash backing is stronger (`-`) | `0.20` | Sloan (1996) Average-Total-Assets-scaled accrual quality check |
 
-$$F_i = \sum_{m \in \mathcal{M}_F} \tilde{w}_{F, m} \cdot z(x_{i, m}) \in [-3.0, +3.0]$$
+$$F_i = \sum_{m \in \mathcal{M}_F} \tilde{w}_{F, m} \cdot z(\text{sign}_m \cdot x_{i, m}) \in [-3.0, +3.0]$$
 
 ### 8.3 Pillar 2: Management Tone & Disclosure Stability Score ($T_i$)
 Measures narrative optimism, clarity, and disclosure stability (higher = more positive / confident / stable management tone; lower = deteriorating tone and/or heavy adverse rewrites):
@@ -643,10 +651,38 @@ Before any implementation milestone is accepted, automated tests (`pytest`) MUST
 
 ---
 
-## 14. Explicit Non-Goals (v1 Scope Boundaries)
+## 14. Explicit Non-Goals (Scope Boundaries)
 
 - **No LLMs, FinBERT, Neural Embeddings, or Trained ML Models:** Explicitly prohibited to preserve 100% determinism, zero inference cost, and full auditability.
-- **No Paid Market Data / Price Feeds:** Equity returns, consensus analyst estimates (IBES), and earnings call transcripts are out of scope for v1 (SEC EDGAR `10-K`/`10-Q` only).
-- **No Automated Trade Execution or Portfolio Optimization:** This is a quantamental research and screening engine, not an order management or execution system.
-- **No Real-Time Intraday Streaming:** Batch/scheduled end-of-day or post-filing ingestion over SEC EDGAR is sufficient and compliant with SEC Fair Access guidance.
-- **No `8-K` Press Release / `20-F` Foreign Filer Ingestion in v1:** Deferred to potential v2 extensions once the core `10-K`/`10-Q` pipeline is battle-tested.
+- **No Paid Market Data / Consensus Feeds:** Commercial terminals, IBES analyst consensus estimates, and earnings-call transcripts are excluded (100% free SEC EDGAR + `yfinance` daily adjusted closes only).
+- **No Automated Trade Execution or Portfolio Optimization:** This is a quantamental research and empirical validation engine, not an order management or execution system.
+- **No Financial Institutions (Banks / Insurers / Credit Networks):** `AXP`, `GS`, `JPM`, `TRV`, and `V` are explicitly excluded from the Dow 30 universe due to non-comparable GAAP statement structures.
+- **No `8-K` Press Release / `20-F` Foreign Filer Ingestion:** Deferred to future extensions.
+
+---
+
+## 15. v2 Institutional Extensions: Data QA Gate & Post-Filing Return Evaluation
+
+### 15.1 Data QA Gate (Zero Silent Drops)
+After Phase 2 scoring, the pipeline computes, prints, and persists (`qa_coverage_audit` table + Excel `Methodology_&_Audit` tab) a full per-ticker and universe-wide coverage audit reporting:
+- Filings discovered vs. ingested (`OK`, `PARTIAL`, `ERROR`).
+- XBRL completeness % across `revenue`, `operating_income`, `net_income`, discrete `operating_cash_flow`, `total_assets`, and `accrual_ratio`.
+- MD&A parse % (`OK` / total) and Risk Factors status breakdown (`OK`, `MISSING`, `NO_MATERIAL_CHANGE`, `TOO_SHORT`, and `RF Fallback` signal count).
+- Signal scoring breakdown (`Scored`, `Baseline Unscored` for initial year-1 filings, and explicit enumeration of any non-baseline skipped rows — zero silent drops).
+
+### 15.2 Post-Filing Market Reaction Test (`src/04_evaluate_returns.py`)
+Evaluates signal efficacy using free `yfinance` split- and dividend-adjusted daily closes vs. `SPY` across forward trading-day horizons $k \in \{+5, +21, +63\}$:
+- **Zero-Leakage Entry Anchor (US/Eastern NYSE Calendar):**
+  - Every filing stores its exact SEC SGML `acceptance_datetime` (`edgartools` `filing.accepted_at`), converted to `America/New_York`.
+  - If accepted on a trading day **strictly before `15:30 ET`** (30-minute pre-close execution buffer), entry is anchored at **that trading day's `16:00 ET` close** — strictly after `acceptance_datetime`, so no pre-filing or same-day intraday return is captured.
+  - If accepted at or after `15:30 ET` (near-close / after-hours), on a weekend/holiday, or if `acceptance_datetime` is missing, entry is anchored at the **next trading day's `16:00 ET` close** (`entry_date > acceptance_et.date()`).
+- **Forward Excess Return Formula:**
+  $$\text{ExcessReturn}_{i, k} = \left(\frac{P^{\text{adj}}_{i, t_0 + k}}{P^{\text{adj}}_{i, t_0}} - 1\right) - \left(\frac{P^{\text{adj}}_{\text{SPY}, t_0 + k}}{P^{\text{adj}}_{\text{SPY}, t_0}} - 1\right)$$
+- **Statistical Reporting (`return_evaluations` & `validation_summary` tables + `Empirical_Validation` Excel Tab):**
+  - Spearman Rank IC ($\rho_s$), $t$-statistic ($t = \rho_s \sqrt{(N-2)/(1-\rho_s^2)}$), and two-sided $p$-value for `divergence_score`, `fundamentals_score`, `tone_score`, `accrual_ratio`, and `mda_disclosure_drift`.
+  - Quintile bucket (`Q1_BULLISH` $\to$ `Q5_BEARISH`) and deterministic signal regime mean/median excess returns, positive hit rates, and `Q1 - Q5` Welch two-sample $t$-test spread.
+- **Publication-Grade Visuals (`outputs/charts/`):**
+  1. `bucket_excess_returns.png` — Quintile excess return bar chart with embedded Spearman Rank IC & $t$-stat callout.
+  2. `signal_ic_and_regimes.png` — Component Rank IC across horizons + deterministic regime `+63d` excess return comparison.
+  3. `case_study_timeline.png` — Flagged ticker Fundamentals vs. Management Tone timeline aligned with rebased stock vs. `SPY` performance and post-filing excess return callouts.
+

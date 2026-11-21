@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Phase 3: Multi-Tab Institutional Excel Report Builder (outputs/divergence_report.xlsx).
+"""Phase 3 (v2): Multi-Tab Institutional Excel Report Builder (outputs/divergence_report.xlsx).
 
-Reads strictly from the SQLite database populated by Phases 1 and 2 and builds a
-deterministically formatted 7-tab Excel workbook with live summary formulas, conditional
-formatting, exact period_end_date & filing_date lineage, raw Loughran-McDonald counts,
-XBRL source tags, TF-IDF cosine similarity term attributions, and methodology/audit logs.
+Builds a deterministically formatted 8-tab Excel workbook from SQLite:
+  1. Executive_Summary     (live Excel formulas + Top Divergences + IC highlights)
+  2. Divergence_Rankings   (latest comparable filing per ticker across 26 non-financial Dow tickers)
+  3. Empirical_Validation  (Spearman Rank IC, t-stats, quintile/regime excess returns, filing-level audit)
+  4. Fundamentals_Detail   (XBRL tags, YTD-standardized CFO, Avg Total Assets & Sloan Accrual Ratio)
+  5. Tone_&_LM_Counts      (raw Loughran-McDonald category counts & proportions)
+  6. Similarity_&_Drift    (PiT TF-IDF cosine similarity, drift, top added/removed terms)
+  7. Time_Series_History   (complete longitudinal signal matrix across all filings)
+  8. Methodology_&_Audit   (v2 methodology, Data QA Gate Coverage Audit table, exceptions log)
 """
 
 from __future__ import annotations
@@ -28,10 +33,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.common import (  # noqa: E402
     DEFAULT_DB_PATH,
     DEFAULT_REPORT_PATH,
+    EXCLUDED_FINANCIAL_DOW_TICKERS,
     get_db_connection,
 )
 
-# Visual theme constants
 NAVY = "1B365D"
 SLATE = "2C4D75"
 ZEBRA = "F7F9FC"
@@ -54,7 +59,6 @@ ZEBRA_FILL = PatternFill(start_color=ZEBRA, end_color=ZEBRA, fill_type="solid")
 THIN_SIDE = Side(border_style="thin", color=BORDER_COLOR)
 CELL_BORDER = Border(left=THIN_SIDE, right=THIN_SIDE, top=THIN_SIDE, bottom=THIN_SIDE)
 
-# Regime fills & fonts
 REGIME_STYLES = {
     "BEARISH_DIVERGENCE": (
         PatternFill(start_color="FADBD8", end_color="FADBD8", fill_type="solid"),
@@ -82,7 +86,6 @@ REGIME_STYLES = {
     ),
 }
 
-# Number format strings
 FMT_DATE = "yyyy-mm-dd"
 FMT_INT = "#,##0"
 FMT_PCT = "0.0%"
@@ -90,9 +93,15 @@ FMT_PCT2 = "0.00%"
 FMT_SIGNED_PCT = "+0.0%;-0.0%;0.0%"
 FMT_SIGNED_PCT2 = "+0.00%;-0.00%;0.00%"
 FMT_SCORE = "+0.00;-0.00;0.00"
+FMT_IC = "+0.0000;-0.0000;0.0000"
+FMT_PVAL = "0.000"
 FMT_SIM = "0.000"
 FMT_MILLIONS = "$#,##0.0"
 FMT_EPS = "$#,##0.00"
+
+
+def _col_letter(headers: list[str], name: str) -> str:
+    return get_column_letter(headers.index(name) + 1)
 
 
 def _fmt_terms(terms_json: str | None, max_items: int = 8) -> str:
@@ -157,7 +166,6 @@ def _apply_diverging_color_scale(ws, col_letter: str, start_row: int, end_row: i
     if end_row < start_row:
         return
     rng = f"{col_letter}{start_row}:{col_letter}{end_row}"
-    # For divergence_score: high positive = Bearish Red, 0 = White, high negative = Bullish Green
     if not invert:
         rule = ColorScaleRule(
             start_type="num", start_value=-2.5, start_color="A9DFBF",
@@ -198,13 +206,7 @@ def _auto_fit_columns(ws, max_width: int = 42, min_width: int = 10, fixed_widths
 
 def _load_latest_run(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
-        """
-        SELECT *
-        FROM pipeline_runs
-        WHERE status = 'SUCCESS'
-        ORDER BY completed_at DESC, started_at DESC
-        LIMIT 1
-        """
+        "SELECT * FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC, started_at DESC LIMIT 1"
     ).fetchone()
     if not row:
         raise RuntimeError("No successful pipeline_runs record found. Run src/02_compute_signals.py first.")
@@ -215,13 +217,12 @@ def build_excel_report(
     db_path: Path | str = DEFAULT_DB_PATH,
     output_path: Path | str = DEFAULT_REPORT_PATH,
 ) -> dict[str, Any]:
-    """Generate the 7-tab Excel research report from SQLite."""
+    """Generate the 8-tab institutional v2 Excel research workbook from SQLite."""
     conn = get_db_connection(db_path)
     run = _load_latest_run(conn)
     run_id = run["run_id"]
     as_of_date = run["as_of_date"]
 
-    # Fetch all scored signals for this run
     all_signals = [
         dict(r)
         for r in conn.execute(
@@ -231,6 +232,7 @@ def build_excel_report(
                    f.fiscal_year,
                    f.fiscal_period,
                    f.filing_lag_days,
+                   f.acceptance_datetime,
                    f.edgar_url,
                    pf.period_end_date AS prior_period_end_date,
                    pf.filing_date AS prior_filing_date
@@ -245,7 +247,6 @@ def build_excel_report(
         ).fetchall()
     ]
 
-    # Latest comparable filing per ticker (where divergence_score is not None, fallback to latest filing)
     latest_by_ticker: dict[str, dict[str, Any]] = {}
     for s in all_signals:
         t = s["ticker"]
@@ -259,14 +260,14 @@ def build_excel_report(
         key=lambda r: (r["divergence_score"] is None, -(r["divergence_score"] or 0.0), r["ticker"]),
     )
 
-    # Fetch Fundamentals Detail (one row per filing <= as_of_date)
     filings_all = [
         dict(r)
         for r in conn.execute(
             """
             SELECT f.*, c.ticker, c.company_name,
                    ds.yoy_basis, ds.rev_yoy, ds.gross_margin_delta, ds.op_margin_delta,
-                   ds.roa_delta, ds.eps_yoy, ds.cash_quality, ds.fcf_margin, ds.cfo_basis
+                   ds.roa_delta, ds.eps_yoy, ds.avg_total_assets, ds.accrual_ratio,
+                   ds.cash_quality, ds.fcf_margin, ds.cfo_basis
             FROM filings f
             JOIN companies c ON c.cik = f.cik
             LEFT JOIN divergence_signals ds
@@ -278,7 +279,6 @@ def build_excel_report(
         ).fetchall()
     ]
 
-    # Index current-period (is_comparative=0) XBRL facts by (accession_number, metric_name, period_type)
     facts_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in conn.execute(
         """
@@ -291,7 +291,6 @@ def build_excel_report(
         d = dict(r)
         facts_map[(d["accession_number"], d["metric_name"], d["period_type"])] = d
 
-    # Fetch Tone & LM Counts audit rows
     tone_rows = [
         dict(r)
         for r in conn.execute(
@@ -316,7 +315,6 @@ def build_excel_report(
         ).fetchall()
     ]
 
-    # Fetch Similarity & Drift audit rows
     sim_rows = [
         dict(r)
         for r in conn.execute(
@@ -338,7 +336,28 @@ def build_excel_report(
         ).fetchall()
     ]
 
-    # Fetch Data Quality / Exceptions rows
+    val_summary_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM validation_summary ORDER BY summary_id ASC"
+        ).fetchall()
+    ]
+    return_eval_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM return_evaluations ORDER BY filing_date DESC, ticker ASC"
+        ).fetchall()
+    ]
+    qa_audit_rows = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT * FROM qa_coverage_audit
+            ORDER BY CASE WHEN ticker = 'UNIVERSE_TOTAL' THEN 1 ELSE 0 END, ticker ASC
+            """
+        ).fetchall()
+    ]
+
     exceptions_rows = [
         dict(r)
         for r in conn.execute(
@@ -364,15 +383,14 @@ def build_excel_report(
             (run_id, as_of_date),
         ).fetchall()
     ]
-
     conn.close()
 
     wb = Workbook()
-    # Remove default sheet; create 7 ordered tabs matching SPEC.md
     wb.remove(wb.active)
 
     ws_exec = wb.create_sheet("Executive_Summary")
     ws_rank = wb.create_sheet("Divergence_Rankings")
+    ws_emp = wb.create_sheet("Empirical_Validation")
     ws_fund = wb.create_sheet("Fundamentals_Detail")
     ws_tone = wb.create_sheet("Tone_&_LM_Counts")
     ws_sim = wb.create_sheet("Similarity_&_Drift")
@@ -388,7 +406,7 @@ def build_excel_report(
         "Prior Period End", "Prior Filing Date",
         "Fundamentals Score (F)", "Tone Score (T)", "Divergence Score (D=F-T)", "Divergence Regime",
         "Rev YoY", "Gross Margin Δ", "Op Margin Δ", "ROA Δ", "EPS YoY",
-        "Cash Quality (Accruals)", "FCF Margin", "CFO Basis",
+        "Accrual Ratio ((NI-OCF)/AvgA)", "Cash Quality", "FCF Margin", "CFO Basis",
         "MD&A Net Tone", "MD&A Net Tone Δ", "MD&A Neg % Δ",
         "MD&A TF-IDF Cosine Sim", "MD&A Drift (1-Sim)",
         "RF TF-IDF Cosine Sim", "RF Fallback?",
@@ -403,7 +421,7 @@ def build_excel_report(
         FMT_DATE, FMT_DATE,
         FMT_SCORE, FMT_SCORE, FMT_SCORE, None,
         FMT_SIGNED_PCT, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT,
-        FMT_SIGNED_PCT2, FMT_PCT, None,
+        FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_PCT, None,
         FMT_SCORE, FMT_SCORE, FMT_SIGNED_PCT2,
         FMT_SIM, FMT_SIM,
         FMT_SIM, None,
@@ -415,7 +433,7 @@ def build_excel_report(
         "center", "center",
         "right", "right", "right", "center",
         "right", "right", "right", "right", "right",
-        "right", "right", "center",
+        "right", "right", "right", "center",
         "right", "right", "right",
         "right", "right",
         "right", "center",
@@ -423,19 +441,20 @@ def build_excel_report(
     ]
 
     for idx, s in enumerate(latest_rankings, start=2):
-        row_vals = [
-            s["ticker"], s["company_name"], s["cik"], s["form_type"], s["fiscal_year"], s["fiscal_period"],
-            s["period_end_date"], s["filing_date"], s["filing_lag_days"],
-            s["prior_period_end_date"], s["prior_filing_date"],
-            s["fundamentals_score"], s["tone_score"], s["divergence_score"], s["divergence_regime"],
-            s["rev_yoy"], s["gross_margin_delta"], s["op_margin_delta"], s["roa_delta"], s["eps_yoy"],
-            s["cash_quality"], s["fcf_margin"], s["cfo_basis"],
-            s["mda_net_tone"], s["mda_net_tone_delta"], s["mda_neg_pct_delta"],
-            s["mda_tfidf_cosine_sim"], s["mda_disclosure_drift"],
-            s["rf_tfidf_cosine_sim"], "YES" if s["rf_fallback_used"] else "NO",
-            _fmt_flags(s["data_quality_flags_json"]), s["edgar_url"],
-        ]
-        ws_rank.append(row_vals)
+        ws_rank.append(
+            [
+                s["ticker"], s["company_name"], s["cik"], s["form_type"], s["fiscal_year"], s["fiscal_period"],
+                s["period_end_date"], s["filing_date"], s["filing_lag_days"],
+                s["prior_period_end_date"], s["prior_filing_date"],
+                s["fundamentals_score"], s["tone_score"], s["divergence_score"], s["divergence_regime"],
+                s["rev_yoy"], s["gross_margin_delta"], s["op_margin_delta"], s["roa_delta"], s["eps_yoy"],
+                s["accrual_ratio"], s["cash_quality"], s["fcf_margin"], s["cfo_basis"],
+                s["mda_net_tone"], s["mda_net_tone_delta"], s["mda_neg_pct_delta"],
+                s["mda_tfidf_cosine_sim"], s["mda_disclosure_drift"],
+                s["rf_tfidf_cosine_sim"], "YES" if s["rf_fallback_used"] else "NO",
+                _fmt_flags(s["data_quality_flags_json"]), s["edgar_url"],
+            ]
+        )
         for c_idx in range(1, len(rank_headers) + 1):
             cell = ws_rank.cell(row=idx, column=c_idx)
             _style_data_cell(cell, idx, rank_formats[c_idx - 1], rank_aligns[c_idx - 1])
@@ -448,14 +467,14 @@ def build_excel_report(
     rank_end = 1 + len(latest_rankings)
     ws_rank.freeze_panes = "C2"
     ws_rank.auto_filter.ref = f"A1:{get_column_letter(len(rank_headers))}{max(rank_end, 2)}"
-    _apply_diverging_color_scale(ws_rank, "L", 2, rank_end, invert=True)
-    _apply_diverging_color_scale(ws_rank, "M", 2, rank_end, invert=True)
-    _apply_diverging_color_scale(ws_rank, "N", 2, rank_end, invert=False)
-    _apply_regime_conditional_formatting(ws_rank, "O", 2, rank_end)
-    _auto_fit_columns(ws_rank, max_width=34, fixed_widths={31: 30, 32: 44})
+    _apply_diverging_color_scale(ws_rank, _col_letter(rank_headers, "Fundamentals Score (F)"), 2, rank_end, invert=True)
+    _apply_diverging_color_scale(ws_rank, _col_letter(rank_headers, "Tone Score (T)"), 2, rank_end, invert=True)
+    _apply_diverging_color_scale(ws_rank, _col_letter(rank_headers, "Divergence Score (D=F-T)"), 2, rank_end, invert=False)
+    _apply_regime_conditional_formatting(ws_rank, _col_letter(rank_headers, "Divergence Regime"), 2, rank_end)
+    _auto_fit_columns(ws_rank, max_width=34, fixed_widths={len(rank_headers) - 1: 30, len(rank_headers): 44})
 
     # =========================================================================
-    # TAB 6: Time_Series_History (Full Signal Matrix across All Filings)
+    # TAB 7: Time_Series_History (Full Longitudinal Signal Matrix)
     # =========================================================================
     hist_headers = [
         "Ticker", "Company", "Form", "FY", "FP",
@@ -463,7 +482,7 @@ def build_excel_report(
         "Prior Period End", "Prior Filing Date",
         "Fundamentals Score (F)", "Tone Score (T)", "Divergence Score (D=F-T)", "Divergence Regime",
         "Rev YoY", "Gross Margin Δ", "Op Margin Δ", "ROA Δ", "EPS YoY",
-        "Cash Quality", "FCF Margin", "CFO Basis",
+        "Accrual Ratio", "Cash Quality", "FCF Margin", "CFO Basis",
         "MD&A Net Tone", "MD&A Net Tone Δ", "MD&A Neg %", "MD&A Neg % Δ",
         "MD&A TF-IDF Cosine Sim", "MD&A Drift (1-Sim)",
         "RF Neg % Δ", "RF TF-IDF Cosine Sim", "RF Fallback?",
@@ -478,7 +497,7 @@ def build_excel_report(
         FMT_DATE, FMT_DATE,
         FMT_SCORE, FMT_SCORE, FMT_SCORE, None,
         FMT_SIGNED_PCT, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT,
-        FMT_SIGNED_PCT2, FMT_PCT, None,
+        FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_PCT, None,
         FMT_SCORE, FMT_SCORE, FMT_PCT2, FMT_SIGNED_PCT2,
         FMT_SIM, FMT_SIM,
         FMT_SIGNED_PCT2, FMT_SIM, None,
@@ -490,7 +509,7 @@ def build_excel_report(
         "center", "center",
         "right", "right", "right", "center",
         "right", "right", "right", "right", "right",
-        "right", "right", "center",
+        "right", "right", "right", "center",
         "right", "right", "right", "right",
         "right", "right",
         "right", "right", "center",
@@ -505,7 +524,7 @@ def build_excel_report(
                 s["prior_period_end_date"], s["prior_filing_date"],
                 s["fundamentals_score"], s["tone_score"], s["divergence_score"], s["divergence_regime"],
                 s["rev_yoy"], s["gross_margin_delta"], s["op_margin_delta"], s["roa_delta"], s["eps_yoy"],
-                s["cash_quality"], s["fcf_margin"], s["cfo_basis"],
+                s["accrual_ratio"], s["cash_quality"], s["fcf_margin"], s["cfo_basis"],
                 s["mda_net_tone"], s["mda_net_tone_delta"], s["mda_neg_pct"], s["mda_neg_pct_delta"],
                 s["mda_tfidf_cosine_sim"], s["mda_disclosure_drift"],
                 s["rf_neg_pct_delta"], s["rf_tfidf_cosine_sim"], "YES" if s["rf_fallback_used"] else "NO",
@@ -521,20 +540,169 @@ def build_excel_report(
     hist_end = 1 + len(all_signals)
     ws_hist.freeze_panes = "C2"
     ws_hist.auto_filter.ref = f"A1:{get_column_letter(len(hist_headers))}{max(hist_end, 2)}"
-    _apply_diverging_color_scale(ws_hist, "M", 2, hist_end, invert=False)
-    _apply_regime_conditional_formatting(ws_hist, "N", 2, hist_end)
-    _auto_fit_columns(ws_hist, max_width=32, fixed_widths={32: 34})
+    _apply_diverging_color_scale(ws_hist, _col_letter(hist_headers, "Divergence Score (D=F-T)"), 2, hist_end, invert=False)
+    _apply_regime_conditional_formatting(ws_hist, _col_letter(hist_headers, "Divergence Regime"), 2, hist_end)
+    _auto_fit_columns(ws_hist, max_width=32, fixed_widths={len(hist_headers) - 1: 34})
 
     # =========================================================================
-    # TAB 3: Fundamentals_Detail (XBRL Audit Trail + YTD-Standardized CFO)
+    # TAB 3: Empirical_Validation (Post-Filing Market Reaction Test vs. SPY)
+    # =========================================================================
+    ws_emp["A1"] = "Empirical Validation — Post-Filing Forward Excess Returns vs. SPY (Strictly Look-Ahead-Free)"
+    ws_emp["A1"].font = TITLE_FONT
+    ws_emp.merge_cells("A1:N1")
+    ws_emp.row_dimensions[1].height = 26
+
+    ws_emp["A2"] = (
+        "Entry anchored strictly after SEC acceptance_datetime (15:30 ET cutoff; post-15:30 ET or weekend/missing -> next trading day close). "
+        "Adjusted closes via yfinance vs. SPY across +5d, +21d, and +63d trading days."
+    )
+    ws_emp["A2"].font = Font(name=FONT_FAMILY, size=10, italic=True, color=SLATE)
+    ws_emp.merge_cells("A2:N2")
+
+    # Section A: Spearman Rank IC Table
+    cur_r = 4
+    ws_emp.cell(cur_r, 1, "Section A: Factor Spearman Rank IC vs. Forward Excess Return (Stock - SPY)").font = SUBHEADER_FONT
+    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=10)
+
+    ic_hdrs = ["Signal / Factor", "Horizon (Trading Days)", "N Obs", "Spearman Rank IC", "t-Statistic", "p-Value (2-sided)", "Expected Sign & Interpretation"]
+    cur_r += 1
+    for ci, h in enumerate(ic_hdrs, start=1):
+        ws_emp.cell(cur_r, ci, h)
+    _style_header_row(ws_emp, cur_r, len(ic_hdrs))
+
+    interp_map = {
+        "divergence_score": "Negative IC expected: higher Bearish Divergence (F - T) predicts lower forward excess return.",
+        "fundamentals_score": "Backward-looking GAAP momentum factor (F).",
+        "tone_score": "Positive IC expected: improving MD&A/RF tone & low drift predicts higher forward excess return.",
+        "accrual_ratio": "Negative IC expected (Sloan 1996): higher non-cash accruals predict lower forward return.",
+        "mda_disclosure_drift": "Negative IC expected (Cohen et al. 2020): larger disclosure rewrites predict underperformance.",
+    }
+    for row_ic in [r for r in val_summary_rows if r["metric_group"] == "RANK_IC"]:
+        cur_r += 1
+        vals = [
+            row_ic["label"], row_ic["horizon_days"], row_ic["n_obs"],
+            row_ic["spearman_ic"], row_ic["t_stat"], row_ic["p_value"],
+            interp_map.get(row_ic["notes"] or "", ""),
+        ]
+        fmts = [None, FMT_INT, FMT_INT, FMT_IC, FMT_SCORE, FMT_PVAL, None]
+        aligns = ["left", "center", "right", "right", "right", "right", "left"]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_emp.cell(cur_r, ci, v)
+            _style_data_cell(c, cur_r, fmts[ci - 1], aligns[ci - 1])
+            if ci == 1 and row_ic["notes"] == "divergence_score":
+                c.font = BOLD_BODY_FONT
+
+    # Section B: Divergence Quintile Buckets + Long-Short Spread
+    cur_r += 2
+    ws_emp.cell(cur_r, 1, "Section B: Divergence Quintile Bucket & Long-Short Spread Excess Returns vs. SPY").font = SUBHEADER_FONT
+    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=10)
+
+    q_hdrs = ["Bucket / Spread", "Horizon (d)", "N Obs", "Mean Excess Ret", "Median Excess Ret", "Hit Rate (% > 0)", "Welch t-Stat", "p-Value"]
+    cur_r += 1
+    for ci, h in enumerate(q_hdrs, start=1):
+        ws_emp.cell(cur_r, ci, h)
+    _style_header_row(ws_emp, cur_r, len(q_hdrs))
+
+    q_rows = [r for r in val_summary_rows if r["metric_group"] in {"QUINTILE_BUCKET", "LONG_SHORT_SPREAD"}]
+    for qr in q_rows:
+        cur_r += 1
+        vals = [
+            qr["label"], qr["horizon_days"], qr["n_obs"],
+            qr["mean_excess_ret"], qr["median_excess_ret"], qr["hit_rate_pos"],
+            qr["t_stat"], qr["p_value"],
+        ]
+        fmts = [None, FMT_INT, FMT_INT, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_PCT, FMT_SCORE, FMT_PVAL]
+        aligns = ["left", "center", "right", "right", "right", "right", "right", "right"]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_emp.cell(cur_r, ci, v)
+            _style_data_cell(c, cur_r, fmts[ci - 1], aligns[ci - 1])
+            if qr["metric_group"] == "LONG_SHORT_SPREAD":
+                c.font = BOLD_BODY_FONT
+                c.fill = SECTION_FILL
+
+    # Section C: Deterministic Regime Bucket Excess Returns
+    cur_r += 2
+    ws_emp.cell(cur_r, 1, "Section C: Deterministic Signal Regime Excess Returns vs. SPY").font = SUBHEADER_FONT
+    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=10)
+
+    r_hdrs = ["Divergence Regime", "Horizon (d)", "N Obs", "Mean Excess Ret", "Median Excess Ret", "Hit Rate (% > 0)"]
+    cur_r += 1
+    for ci, h in enumerate(r_hdrs, start=1):
+        ws_emp.cell(cur_r, ci, h)
+    _style_header_row(ws_emp, cur_r, len(r_hdrs))
+
+    for rr in [r for r in val_summary_rows if r["metric_group"] == "REGIME_BUCKET"]:
+        cur_r += 1
+        vals = [rr["label"], rr["horizon_days"], rr["n_obs"], rr["mean_excess_ret"], rr["median_excess_ret"], rr["hit_rate_pos"]]
+        fmts = [None, FMT_INT, FMT_INT, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_PCT]
+        aligns = ["center", "center", "right", "right", "right", "right"]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_emp.cell(cur_r, ci, v)
+            _style_data_cell(c, cur_r, fmts[ci - 1], aligns[ci - 1])
+            if ci == 1 and v in REGIME_STYLES:
+                c.fill, c.font = REGIME_STYLES[v]
+
+    # Section D: Filing-Level Return Audit Table
+    cur_r += 2
+    ws_emp.cell(cur_r, 1, "Section D: Filing-Level Post-Filing Return Audit Trail").font = SUBHEADER_FONT
+    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=18)
+
+    ev_hdrs = [
+        "Ticker", "Form", "Period End", "Filing Date", "Acceptance (ET)",
+        "Entry Rule", "Entry Date", "F-Score", "T-Score", "D-Score", "Regime", "Quintile",
+        "Stock +5d", "Excess +5d", "Stock +21d", "Excess +21d", "Stock +63d", "Excess +63d",
+    ]
+    cur_r += 1
+    for ci, h in enumerate(ev_hdrs, start=1):
+        ws_emp.cell(cur_r, ci, h)
+    _style_header_row(ws_emp, cur_r, len(ev_hdrs))
+
+    ev_fmts = [
+        None, None, FMT_DATE, FMT_DATE, None,
+        None, FMT_DATE, FMT_SCORE, FMT_SCORE, FMT_SCORE, None, None,
+        FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2,
+    ]
+    ev_aligns = [
+        "center", "center", "center", "center", "center",
+        "center", "center", "right", "right", "right", "center", "center",
+        "right", "right", "right", "right", "right", "right",
+    ]
+    for ev in return_eval_rows:
+        cur_r += 1
+        vals = [
+            ev["ticker"], ev["form_type"], ev["period_end_date"], ev["filing_date"],
+            (ev["acceptance_et"] or "")[:19], ev["entry_rule"], ev["entry_date"],
+            ev["fundamentals_score"], ev["tone_score"], ev["divergence_score"],
+            ev["divergence_regime"], ev["divergence_bucket"],
+            ev["stock_ret_5d"], ev["excess_ret_5d"],
+            ev["stock_ret_21d"], ev["excess_ret_21d"],
+            ev["stock_ret_63d"], ev["excess_ret_63d"],
+        ]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_emp.cell(cur_r, ci, v)
+            _style_data_cell(c, cur_r, ev_fmts[ci - 1], ev_aligns[ci - 1])
+            if ci == 1:
+                c.font = BOLD_BODY_FONT
+            elif ci == 11 and v in REGIME_STYLES:
+                c.fill, c.font = REGIME_STYLES[v]
+
+    ws_emp.freeze_panes = "A4"
+    _auto_fit_columns(ws_emp, max_width=40, fixed_widths={1: 32, 6: 34, 7: 44})
+
+    # =========================================================================
+    # TAB 4: Fundamentals_Detail (XBRL Audit Trail + Avg Assets & Accruals)
     # =========================================================================
     fund_headers = [
         "Ticker", "Accession Number", "Form", "FY", "FP",
         "Period End Date", "Filing Date", "YoY Basis",
         "Revenue ($M)", "Gross Profit ($M)", "Operating Income ($M)", "Net Income ($M)",
         "Diluted EPS", "Discrete CFO ($M)", "CFO Basis", "Discrete CapEx ($M)", "FCF ($M)",
-        "Total Assets ($M)",
-        "Rev YoY", "Op Margin Δ", "ROA Δ", "Cash Quality",
+        "Total Assets ($M)", "Avg Total Assets ($M)",
+        "Rev YoY", "Op Margin Δ", "ROA Δ", "Accrual Ratio ((NI-OCF)/AvgA)", "Cash Quality",
         "Revenue XBRL Tag", "OpInc XBRL Tag", "NetIncome XBRL Tag", "CFO XBRL Tag", "Assets XBRL Tag",
     ]
     ws_fund.append(fund_headers)
@@ -545,8 +713,8 @@ def build_excel_report(
         FMT_DATE, FMT_DATE, None,
         FMT_MILLIONS, FMT_MILLIONS, FMT_MILLIONS, FMT_MILLIONS,
         FMT_EPS, FMT_MILLIONS, None, FMT_MILLIONS, FMT_MILLIONS,
-        FMT_MILLIONS,
-        FMT_SIGNED_PCT, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2,
+        FMT_MILLIONS, FMT_MILLIONS,
+        FMT_SIGNED_PCT, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2,
         None, None, None, None, None,
     ]
     fund_aligns = [
@@ -554,8 +722,8 @@ def build_excel_report(
         "center", "center", "center",
         "right", "right", "right", "right",
         "right", "right", "center", "right", "right",
-        "right",
-        "right", "right", "right", "right",
+        "right", "right",
+        "right", "right", "right", "right", "right",
         "left", "left", "left", "left", "left",
     ]
 
@@ -579,6 +747,7 @@ def build_excel_report(
         capex_m, _ = _val_m("capex")
         fcf_m = (cfo_m - abs(capex_m)) if (cfo_m is not None and capex_m is not None) else None
         assets_m, assets_tag = _val_m("total_assets", "INSTANT")
+        avg_assets_m = f["avg_total_assets"] / 1e6 if f.get("avg_total_assets") is not None else None
 
         ws_fund.append(
             [
@@ -586,8 +755,8 @@ def build_excel_report(
                 f["period_end_date"], f["filing_date"], f["yoy_basis"],
                 rev_m, gp_m, op_m, ni_m,
                 eps_val, cfo_m, f["cfo_basis"], capex_m, fcf_m,
-                assets_m,
-                f["rev_yoy"], f["op_margin_delta"], f["roa_delta"], f["cash_quality"],
+                assets_m, avg_assets_m,
+                f["rev_yoy"], f["op_margin_delta"], f["roa_delta"], f["accrual_ratio"], f["cash_quality"],
                 rev_tag, op_tag, ni_tag, cfo_tag, assets_tag,
             ]
         )
@@ -602,7 +771,7 @@ def build_excel_report(
     _auto_fit_columns(ws_fund, max_width=38)
 
     # =========================================================================
-    # TAB 4: Tone_&_LM_Counts (Raw Loughran-McDonald Counts & Ratios Audit)
+    # TAB 5: Tone_&_LM_Counts
     # =========================================================================
     tone_headers = [
         "Ticker", "Accession Number", "Form", "FY", "FP",
@@ -655,7 +824,7 @@ def build_excel_report(
     _auto_fit_columns(ws_tone, max_width=28)
 
     # =========================================================================
-    # TAB 5: Similarity_&_Drift (TF-IDF Cosine Similarity & Term Attribution)
+    # TAB 6: Similarity_&_Drift
     # =========================================================================
     sim_headers = [
         "Ticker", "Form", "Section", "Comparison Basis",
@@ -699,9 +868,7 @@ def build_excel_report(
         ws_sim.row_dimensions[idx].height = 30
         for c_idx in range(1, len(sim_headers) + 1):
             cell = ws_sim.cell(row=idx, column=c_idx)
-            _style_data_cell(
-                cell, idx, sim_formats[c_idx - 1], sim_aligns[c_idx - 1], wrap=(c_idx in {16, 17})
-            )
+            _style_data_cell(cell, idx, sim_formats[c_idx - 1], sim_aligns[c_idx - 1], wrap=(c_idx in {16, 17}))
             if c_idx == 1:
                 cell.font = BOLD_BODY_FONT
 
@@ -720,34 +887,34 @@ def build_excel_report(
     _auto_fit_columns(ws_sim, max_width=28, fixed_widths={16: 54, 17: 54})
 
     # =========================================================================
-    # TAB 1: Executive_Summary (Formula-Driven KPIs + Top Divergences)
+    # TAB 1: Executive_Summary (Dynamic Column-Letter Formulas + Highlights)
     # =========================================================================
-    ws_exec["A1"] = "Automated Earnings & Management Tone Divergence Engine — Executive Summary"
+    ws_exec["A1"] = "Automated Earnings & Management Tone Divergence Engine (v2) — Executive Summary"
     ws_exec["A1"].font = TITLE_FONT
     ws_exec.merge_cells("A1:K1")
     ws_exec.row_dimensions[1].height = 28
 
     ws_exec["A2"] = (
-        "100% Free SEC EDGAR (10-K/10-Q via edgartools) | Strict Point-in-Time (period_end_date & filing_date) "
-        "| Deterministic Loughran-McDonald + PiT TF-IDF Cosine Similarity | Zero Black-Box ML/LLM"
+        "26 Non-Financial Dow 30 Universe (Excl. AXP, GS, JPM, TRV, V) | Expanding PiT 5/95 Winsorization | "
+        "Avg-Assets Sloan Accruals | Post-Filing Excess Returns vs. SPY | Zero ML/LLM"
     )
     ws_exec["A2"].font = Font(name=FONT_FAMILY, size=10, italic=True, color=SLATE)
     ws_exec.merge_cells("A2:K2")
 
-    # Run Metadata (Rows 4-11, Cols A-B) & Live Formula KPI Summary (Cols D-G)
     ws_exec["A4"] = "Pipeline Run Metadata"
     ws_exec["A4"].font = SUBHEADER_FONT
     ws_exec["A4"].fill = SECTION_FILL
     ws_exec.merge_cells("A4:B4")
 
+    univ_list = json.loads(run["universe_json"])
     meta_pairs = [
+        ("Engine Version", "v2.0 (Institutional Deterministic)"),
         ("As-Of Cutoff Date", as_of_date),
-        ("Pipeline Run ID", run_id),
-        ("Universe", ", ".join(json.loads(run["universe_json"]))),
+        ("Universe Size", f"{len(univ_list)} non-financial Dow tickers (Excl: {', '.join(EXCLUDED_FINANCIAL_DOW_TICKERS)})"),
         ("Total Filings Analyzed", len(all_signals)),
         ("Comparable Scored Signals", sum(1 for s in all_signals if s["divergence_score"] is not None)),
-        ("LM Lexicon Version", run["lexicon_version"]),
-        ("LM Lexicon SHA-256", run["lexicon_sha256"]),
+        ("Post-Filing Returns Evaluated", len(return_eval_rows)),
+        ("LM Lexicon Version / SHA-256", f"{run['lexicon_version']} | {run['lexicon_sha256'][:16]}..."),
         ("Black-Box ML / LLM Used", "NONE (100% Deterministic)"),
     ]
     for offset, (label, val) in enumerate(meta_pairs, start=5):
@@ -759,7 +926,12 @@ def build_excel_report(
         c2.font = BODY_FONT
         c2.border = CELL_BORDER
 
-    # Live Excel Formula Regime Breakdown Table (Cols D-G, Rows 4-11)
+    # Live Excel Formula Regime Breakdown Table (dynamically resolved column letters!)
+    rank_reg_col = _col_letter(rank_headers, "Divergence Regime")
+    hist_reg_col = _col_letter(hist_headers, "Divergence Regime")
+    hist_d_col = _col_letter(hist_headers, "Divergence Score (D=F-T)")
+    hist_cos_col = _col_letter(hist_headers, "MD&A TF-IDF Cosine Sim")
+
     ws_exec["D4"] = "Regime Breakdown (Live Formulas)"
     ws_exec["D4"].font = SUBHEADER_FONT
     ws_exec["D4"].fill = SECTION_FILL
@@ -775,55 +947,46 @@ def build_excel_report(
     ws_exec.row_dimensions[5].height = 24
 
     regimes_order = [
-        "BEARISH_DIVERGENCE",
-        "BULLISH_DIVERGENCE",
-        "ALIGNED_STRONG",
-        "ALIGNED_WEAK",
-        "NEUTRAL",
-        "INSUFFICIENT_DATA",
+        "BEARISH_DIVERGENCE", "BULLISH_DIVERGENCE",
+        "ALIGNED_STRONG", "ALIGNED_WEAK", "NEUTRAL", "INSUFFICIENT_DATA",
     ]
     for offset, reg in enumerate(regimes_order, start=6):
         c_reg = ws_exec.cell(row=offset, column=4, value=reg)
         c_lat = ws_exec.cell(
             row=offset, column=5,
-            value=f'=COUNTIF(Divergence_Rankings!$O$2:$O${rank_end}, D{offset})',
+            value=f'=COUNTIF(Divergence_Rankings!${rank_reg_col}$2:${rank_reg_col}${rank_end}, D{offset})',
         )
         c_all = ws_exec.cell(
             row=offset, column=6,
-            value=f'=COUNTIF(Time_Series_History!$N$2:$N${hist_end}, D{offset})',
+            value=f'=COUNTIF(Time_Series_History!${hist_reg_col}$2:${hist_reg_col}${hist_end}, D{offset})',
         )
         c_avg_d = ws_exec.cell(
             row=offset, column=7,
-            value=f'=IF(F{offset}>0, IFERROR(AVERAGEIF(Time_Series_History!$N$2:$N${hist_end}, D{offset}, Time_Series_History!$M$2:$M${hist_end}), ""), "")',
+            value=f'=IF(F{offset}>0, IFERROR(AVERAGEIF(Time_Series_History!${hist_reg_col}$2:${hist_reg_col}${hist_end}, D{offset}, Time_Series_History!${hist_d_col}$2:${hist_d_col}${hist_end}), ""), "")',
         )
         c_avg_sim = ws_exec.cell(
             row=offset, column=8,
-            value=f'=IF(F{offset}>0, IFERROR(AVERAGEIF(Time_Series_History!$N$2:$N${hist_end}, D{offset}, Time_Series_History!$AA$2:$AA${hist_end}), ""), "")',
+            value=f'=IF(F{offset}>0, IFERROR(AVERAGEIF(Time_Series_History!${hist_reg_col}$2:${hist_reg_col}${hist_end}, D{offset}, Time_Series_History!${hist_cos_col}$2:${hist_cos_col}${hist_end}), ""), "")',
         )
         _style_data_cell(c_reg, offset, align="center")
         _style_data_cell(c_lat, offset, FMT_INT, "right")
         _style_data_cell(c_all, offset, FMT_INT, "right")
         _style_data_cell(c_avg_d, offset, FMT_SCORE, "right")
         _style_data_cell(c_avg_sim, offset, FMT_SIM, "right")
-        fill_r, font_r = REGIME_STYLES[reg]
-        c_reg.fill = fill_r
-        c_reg.font = font_r
+        c_reg.fill, c_reg.font = REGIME_STYLES[reg]
 
-    # Total row
     tot_r = 12
     ws_exec.cell(row=tot_r, column=4, value="TOTAL").font = BOLD_BODY_FONT
-    ws_exec.cell(row=tot_r, column=4).border = CELL_BORDER
     ws_exec.cell(row=tot_r, column=5, value="=SUM(E6:E11)").number_format = FMT_INT
     ws_exec.cell(row=tot_r, column=6, value="=SUM(F6:F11)").number_format = FMT_INT
-    ws_exec.cell(row=tot_r, column=7, value=f"=IFERROR(AVERAGE(Time_Series_History!$M$2:$M${hist_end}), 0)").number_format = FMT_SCORE
-    ws_exec.cell(row=tot_r, column=8, value=f"=IFERROR(AVERAGE(Time_Series_History!$AA$2:$AA${hist_end}), 0)").number_format = FMT_SIM
+    ws_exec.cell(row=tot_r, column=7, value=f"=IFERROR(AVERAGE(Time_Series_History!${hist_d_col}$2:${hist_d_col}${hist_end}), 0)").number_format = FMT_SCORE
+    ws_exec.cell(row=tot_r, column=8, value=f"=IFERROR(AVERAGE(Time_Series_History!${hist_cos_col}$2:${hist_cos_col}${hist_end}), 0)").number_format = FMT_SIM
     for col_i in range(4, 9):
         c = ws_exec.cell(row=tot_r, column=col_i)
         c.font = BOLD_BODY_FONT
         c.border = CELL_BORDER
         c.fill = SECTION_FILL
 
-    # Helper to render compact highlight tables on Executive_Summary
     def _write_exec_table(start_row: int, title: str, rows_data: list[dict[str, Any]]) -> int:
         ws_exec.cell(row=start_row, column=1, value=title).font = SUBHEADER_FONT
         ws_exec.cell(row=start_row, column=1).fill = SECTION_FILL
@@ -832,95 +995,85 @@ def build_excel_report(
         hdrs = [
             "Ticker", "Form", "FY / FP", "Period End", "Filing Date",
             "F-Score", "T-Score", "D-Score (F-T)", "Regime",
-            "Rev YoY", "MD&A Cosine Sim",
+            "Accrual Ratio", "MD&A Cosine Sim",
         ]
         for ci, h in enumerate(hdrs, start=1):
             ws_exec.cell(row=hdr_row, column=ci, value=h)
         _style_header_row(ws_exec, hdr_row, len(hdrs))
 
-        fmts = [None, None, None, FMT_DATE, FMT_DATE, FMT_SCORE, FMT_SCORE, FMT_SCORE, None, FMT_SIGNED_PCT, FMT_SIM]
+        fmts = [None, None, None, FMT_DATE, FMT_DATE, FMT_SCORE, FMT_SCORE, FMT_SCORE, None, FMT_SIGNED_PCT2, FMT_SIM]
         aligns = ["center", "center", "center", "center", "center", "right", "right", "right", "center", "right", "right"]
 
-        cur_r = hdr_row + 1
+        cur_row = hdr_row + 1
         for item in rows_data:
             vals = [
-                item["ticker"],
-                item["form_type"],
-                f"FY{item['fiscal_year']} {item['fiscal_period']}",
-                item["period_end_date"],
-                item["filing_date"],
-                item["fundamentals_score"],
-                item["tone_score"],
-                item["divergence_score"],
-                item["divergence_regime"],
-                item["rev_yoy"],
-                item["mda_tfidf_cosine_sim"],
+                item["ticker"], item["form_type"], f"FY{item['fiscal_year']} {item['fiscal_period']}",
+                item["period_end_date"], item["filing_date"],
+                item["fundamentals_score"], item["tone_score"], item["divergence_score"],
+                item["divergence_regime"], item["accrual_ratio"], item["mda_tfidf_cosine_sim"],
             ]
             for ci, v in enumerate(vals, start=1):
-                c = ws_exec.cell(row=cur_r, column=ci, value=v)
-                _style_data_cell(c, cur_r, fmts[ci - 1], aligns[ci - 1])
+                c = ws_exec.cell(row=cur_row, column=ci, value=v)
+                _style_data_cell(c, cur_row, fmts[ci - 1], aligns[ci - 1])
                 if ci == 1:
                     c.font = BOLD_BODY_FONT
                 elif ci == 9 and v in REGIME_STYLES:
                     c.fill, c.font = REGIME_STYLES[v]
-            cur_r += 1
-        return cur_r + 1
+            cur_row += 1
+        return cur_row + 1
 
     scored_all = [s for s in all_signals if s["divergence_score"] is not None]
     top_bearish = sorted(
         [s for s in scored_all if s["divergence_regime"] == "BEARISH_DIVERGENCE"]
-        or sorted(scored_all, key=lambda x: -x["divergence_score"])[:5],
+        or sorted(scored_all, key=lambda x: -x["divergence_score"])[:10],
         key=lambda x: -x["divergence_score"],
     )[:10]
     top_bullish = sorted(
         [s for s in scored_all if s["divergence_regime"] == "BULLISH_DIVERGENCE"]
-        or sorted(scored_all, key=lambda x: x["divergence_score"])[:5],
+        or sorted(scored_all, key=lambda x: x["divergence_score"])[:10],
         key=lambda x: x["divergence_score"],
     )[:10]
     top_drift = sorted(
         [s for s in scored_all if s["mda_tfidf_cosine_sim"] is not None],
         key=lambda x: x["mda_tfidf_cosine_sim"],
-    )[:8]
+    )[:10]
 
-    next_r = _write_exec_table(14, "Latest Comparable Signal per Pilot Ticker (As-Of Cutoff)", latest_rankings)
-    next_r = _write_exec_table(next_r, "Top Bearish Divergences Across Pilot History (Headline Strength vs. Cautionary Tone/Drift)", top_bearish)
-    next_r = _write_exec_table(next_r, "Top Bullish Divergences Across Pilot History (Weak Headline Numbers vs. Stabilizing Tone)", top_bullish)
-    _write_exec_table(next_r, "Largest MD&A Disclosure Rewrites (Lowest Point-in-Time TF-IDF Cosine Similarity)", top_drift)
+    next_r = _write_exec_table(14, "Top 10 Bearish Divergences Across Universe (Headline Strength vs. Cautionary Tone/Drift)", top_bearish)
+    next_r = _write_exec_table(next_r, "Top 10 Bullish Divergences Across Universe (Weak Headline Numbers vs. Stabilizing Tone)", top_bullish)
+    _write_exec_table(next_r, "Top 10 Largest MD&A Disclosure Rewrites (Lowest Point-in-Time TF-IDF Cosine Similarity)", top_drift)
 
     ws_exec.freeze_panes = "A4"
-    _auto_fit_columns(ws_exec, max_width=34, fixed_widths={1: 24, 2: 40, 4: 24, 5: 16, 6: 20, 7: 18, 8: 20})
+    _auto_fit_columns(ws_exec, max_width=36, fixed_widths={1: 26, 2: 46, 4: 24, 5: 16, 6: 20, 7: 18, 8: 20})
 
     # =========================================================================
-    # TAB 7: Methodology_&_Audit (Formulas, Run Log & Data Quality Exceptions)
+    # TAB 8: Methodology_&_Audit (Methodology + Data QA Gate + Exceptions)
     # =========================================================================
-    ws_meth["A1"] = "Methodology, Scoring Contract & Data Quality Audit Log"
+    ws_meth["A1"] = "v2 Methodology, Data QA Gate Coverage Audit & Exceptions Log"
     ws_meth["A1"].font = TITLE_FONT
-    ws_meth.merge_cells("A1:K1")
+    ws_meth.merge_cells("A1:Q1")
     ws_meth.row_dimensions[1].height = 26
 
     meth_rows = [
-        ("Architecture Invariant", "100% Free SEC EDGAR (10-K/10-Q via edgartools); Zero Black-Box ML/LLM Scoring; Strict Point-in-Time (period_end_date + filing_date)."),
+        ("Universe & Exclusions", f"26 non-financial Dow 30 tickers (25 current non-financial Dow 30 + INTC through Nov 2024). Explicitly excluded Financials/Banks/Insurers: {', '.join(EXCLUDED_FINANCIAL_DOW_TICKERS)}."),
+        ("Zero Black-Box ML/LLM", "100% deterministic closed-form scoring: SRAF Loughran-McDonald dictionary counts + PiT TF-IDF cosine similarity + XBRL GAAP accounting ratios."),
+        ("Average-Assets Accrual Ratio", "Sloan (1996) Accrual Ratio = (Net Income - Discrete OCF) / Avg Total Assets, where Avg Total Assets = 0.5 * (Beginning Assets + Ending Assets) resolved strictly point-in-time."),
+        ("Expanding PiT 5/95 Winsorization", "Before z-scoring every sub-factor at filing_date = t, the expanding reference pool (strictly filing_date <= t) and target value are clipped to [P05, P95] computed exclusively on <= t observations, then MAD-standardized and clipped to [-3, +3]."),
         ("YTD Cash Flow Standardization", "10-Q Q1 = 3M YTD direct; Q2 discrete = YTD_Q2 - prior PiT same-FY YTD_Q1; Q3 discrete = YTD_Q3 - prior PiT same-FY YTD_Q2; 10-K = Full-Year direct (Q4 derived FY - YTD_Q3 for audit)."),
-        ("Loughran-McDonald Tone", "Canonical SRAF Master Dictionary CSV (strict value > 0 active membership; negative removal years excluded; zero stemming). NetTone = (Pos - Neg) / (Pos + Neg)."),
-        ("PiT TF-IDF Cosine Similarity", "Same-form YoY comparable pairing (10-K vs prior 10-K; 10-Q vs prior-year same-quarter 10-Q). Sublinear TF (1 + ln(tf)) * smoothed PiT IDF strictly computed on documents with filing_date <= current.filing_date. DisclosureDrift = 1 - CosineSim."),
-        ("Risk Factors 10-Q Fallback", "When 10-Q Part II Item 1A is absent (e.g., JNJ) or 'no material changes' boilerplate (<150w, e.g., CAT), RF metrics are marked fallback and MD&A sub-weights are deterministically renormalized to sum to 1.0."),
-        ("Fundamentals Score (F)", "Weighted PiT MAD robust z-score (clipped [-3, +3], strictly filing_date <= t): 30% Rev YoY + 25% Op Margin Δ + 25% ROA Δ + 20% Sloan Cash Quality ((CFO - NI) / Assets)."),
-        ("Tone & Stability Score (T)", "Weighted PiT MAD robust z-score (clipped [-3, +3]): 30% MD&A ΔNetTone + 20% (-MD&A ΔNeg%) + 15% (-MD&A ΔCaution%) + 20% (-MD&A Drift) + 15% RF Blend (auto-renormalized when 10-Q RF missing/no-change)."),
-        ("Divergence Score & Regimes", "D = F - T. BEARISH_DIVERGENCE: D >= +1.00 and T < 0; BULLISH_DIVERGENCE: D <= -1.00 and T > 0; ALIGNED_STRONG: |D| < 1.00, F >= 0.50, T >= 0.50; ALIGNED_WEAK: |D| < 1.00, F <= -0.50, T <= -0.50."),
+        ("Post-Filing Return Alignment", "yfinance Adjusted Close vs. SPY (+5d, +21d, +63d trading days) anchored strictly after SEC SGML acceptance_datetime (15:30 ET cutoff -> post-15:30 ET/weekend/missing anchors at NEXT trading day close)."),
         ("Lexicon Checksum (SHA-256)", f"{run['lexicon_version']} | {run['lexicon_sha256']}"),
         ("Run Config Snapshot (JSON)", run["config_json"]),
     ]
 
-    ws_meth["A3"] = "Section 1: Methodology & Reproducibility Parameters"
+    ws_meth["A3"] = "Section 1: v2 Methodology & Reproducibility Parameters"
     ws_meth["A3"].font = SUBHEADER_FONT
     ws_meth["A3"].fill = SECTION_FILL
-    ws_meth.merge_cells("A3:K3")
+    ws_meth.merge_cells("A3:Q3")
 
     cur_r = 4
     for param, desc in meth_rows:
         c1 = ws_meth.cell(row=cur_r, column=1, value=param)
         c2 = ws_meth.cell(row=cur_r, column=2, value=desc)
-        ws_meth.merge_cells(start_row=cur_r, start_column=2, end_row=cur_r, end_column=11)
+        ws_meth.merge_cells(start_row=cur_r, start_column=2, end_row=cur_r, end_column=17)
         c1.font = BOLD_BODY_FONT
         c1.fill = ZEBRA_FILL
         c1.border = CELL_BORDER
@@ -931,10 +1084,52 @@ def build_excel_report(
         ws_meth.row_dimensions[cur_r].height = 28 if len(desc) > 130 else 20
         cur_r += 1
 
-    # Section 2: Data Quality & Exceptions Table
+    # Section 2: Data QA Gate Coverage Audit Table
     cur_r += 1
-    ws_meth.cell(row=cur_r, column=1, value="Section 2: Data Quality Flags, Fallbacks & Section Exceptions").font = SUBHEADER_FONT
-    ws_meth.cell(row=cur_r, column=1).fill = SECTION_FILL
+    ws_meth.cell(cur_r, 1, "Section 2: Data QA Gate — Full Coverage Audit (Zero Silent Drops)").font = SUBHEADER_FONT
+    ws_meth.cell(cur_r, 1).fill = SECTION_FILL
+    ws_meth.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=17)
+
+    qa_hdr_row = cur_r + 1
+    qa_headers = [
+        "Ticker", "Filings", "Parse OK", "Partial", "Errors",
+        "Rev %", "OpInc %", "NetInc %", "CFO %", "Assets %", "Accrual %", "MD&A %",
+        "RF OK", "RF Missing", "RF No-Change", "RF Fallbacks", "Scored / Base / Skip",
+    ]
+    for ci, h in enumerate(qa_headers, start=1):
+        ws_meth.cell(qa_hdr_row, ci, h)
+    _style_header_row(ws_meth, qa_hdr_row, len(qa_headers))
+
+    cur_r = qa_hdr_row
+    for qa in qa_audit_rows:
+        cur_r += 1
+        is_tot = qa["ticker"] == "UNIVERSE_TOTAL"
+        vals = [
+            qa["ticker"], qa["filings_ingested"], qa["parse_ok_count"], qa["parse_partial_count"], qa["parse_error_count"],
+            qa["xbrl_rev_pct"], qa["xbrl_opinc_pct"], qa["xbrl_ni_pct"], qa["xbrl_cfo_discrete_pct"],
+            qa["xbrl_assets_pct"], qa["xbrl_accrual_pct"], qa["mda_ok_pct"],
+            qa["rf_ok_count"], qa["rf_missing_count"], qa["rf_no_change_count"], qa["rf_fallback_signals"],
+            f"{qa['signals_scored']} / {qa['signals_baseline_unscored']} / {qa['signals_skipped_other']}",
+        ]
+        fmts = [
+            None, FMT_INT, FMT_INT, FMT_INT, FMT_INT,
+            FMT_PCT, FMT_PCT, FMT_PCT, FMT_PCT, FMT_PCT, FMT_PCT, FMT_PCT,
+            FMT_INT, FMT_INT, FMT_INT, FMT_INT, None,
+        ]
+        aligns = ["left"] + ["right"] * 15 + ["center"]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_meth.cell(cur_r, ci, v)
+            _style_data_cell(c, cur_r, fmts[ci - 1], aligns[ci - 1])
+            if is_tot:
+                c.font = BOLD_BODY_FONT
+                c.fill = SECTION_FILL
+            elif ci == 1:
+                c.font = BOLD_BODY_FONT
+
+    # Section 3: Data Quality & Section Exceptions Table
+    cur_r += 2
+    ws_meth.cell(cur_r, 1, "Section 3: Data Quality Flags, Fallbacks & Section Exceptions").font = SUBHEADER_FONT
+    ws_meth.cell(cur_r, 1).fill = SECTION_FILL
     ws_meth.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=11)
 
     ex_hdr_row = cur_r + 1
@@ -944,7 +1139,7 @@ def build_excel_report(
         "Regime", "Data Quality Flags",
     ]
     for ci, h in enumerate(ex_headers, start=1):
-        ws_meth.cell(row=ex_hdr_row, column=ci, value=h)
+        ws_meth.cell(ex_hdr_row, ci, h)
     _style_header_row(ws_meth, ex_hdr_row, len(ex_headers))
 
     for offset, ex in enumerate(exceptions_rows, start=ex_hdr_row + 1):
@@ -956,13 +1151,12 @@ def build_excel_report(
         aligns_e = ["center", "center", "center", "center", "center", "center", "center", "center", "right", "center", "left"]
         fmts_e = [None, None, None, FMT_DATE, FMT_DATE, None, None, None, FMT_INT, None, None]
         for ci, v in enumerate(vals, start=1):
-            c = ws_meth.cell(row=offset, column=ci, value=v)
+            c = ws_meth.cell(offset, ci, v)
             _style_data_cell(c, offset, fmts_e[ci - 1], aligns_e[ci - 1])
 
     ws_meth.freeze_panes = "A4"
-    _auto_fit_columns(ws_meth, max_width=34, fixed_widths={1: 28, 11: 42})
+    _auto_fit_columns(ws_meth, max_width=32, fixed_widths={1: 26, 11: 40, 17: 22})
 
-    # Save workbook
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(out_path))
@@ -973,22 +1167,21 @@ def build_excel_report(
         "latest_tickers": len(latest_rankings),
         "total_signals": len(all_signals),
         "scored_signals": len(scored_all),
-        "tone_rows": len(tone_rows),
-        "similarity_rows": len(sim_rows),
-        "exceptions_rows": len(exceptions_rows),
+        "return_eval_rows": len(return_eval_rows),
+        "qa_rows": len(qa_audit_rows),
     }
-    print(f"[Phase 3 Complete] Exported multi-tab Excel report to {out_path}")
+    print(f"[Phase 3 v2 Complete] Exported 8-tab Excel report to {out_path}")
     print(f"  Sheets ({len(wb.sheetnames)}): {', '.join(wb.sheetnames)}")
     print(
-        f"  Rows: rankings={len(latest_rankings)}, history={len(all_signals)} "
-        f"(scored={len(scored_all)}), fundamentals={len(filings_all)}, "
-        f"tone={len(tone_rows)}, similarity={len(sim_rows)}, exceptions={len(exceptions_rows)}"
+        f"  Rows: rankings={len(latest_rankings)}, history={len(all_signals)} (scored={len(scored_all)}), "
+        f"returns={len(return_eval_rows)}, fundamentals={len(filings_all)}, tone={len(tone_rows)}, "
+        f"similarity={len(sim_rows)}, qa={len(qa_audit_rows)}"
     )
     return report_stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 3: Export multi-tab Excel divergence report.")
+    parser = argparse.ArgumentParser(description="Phase 3 (v2): Export 8-tab Excel divergence & validation report.")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to SQLite DB")
     parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="Output .xlsx path")
     args = parser.parse_args()

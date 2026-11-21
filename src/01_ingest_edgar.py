@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Phase 1: SEC EDGAR 10-K / 10-Q Ingestion into SQLite with Strict Point-in-Time Tracking.
+"""Phase 1 (v2): SEC EDGAR 10-K / 10-Q Ingestion into SQLite with Strict Point-in-Time Tracking.
 
-Ingests US equity filings via edgartools from 2022-01-01 onward for the target universe
-(default: AAPL, MSFT, NVDA, JNJ, CAT), preserving dual-date lineage (period_end_date and
-filing_date), standardized XBRL financial facts with YTD-standardized 10-Q operating cash
-flows, and cleaned MD&A / Risk Factors narrative prose.
+Ingests US equity filings via edgartools from 2022-01-01 onward for the 26 non-financial Dow 30
+universe (explicitly excluding Financials/Banks/Insurers: AXP, GS, JPM, TRV, V). Captures exact
+SGML acceptance_datetime, period_end_date, filing_date, standardized XBRL facts (including
+YTD-standardized 10-Q operating cash flows and GAAP operating-income fallbacks), and cleaned
+MD&A / Risk Factors prose. Runs an explicit Data QA Gate with zero silent drops.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-# Configure edgartools local cache directory BEFORE importing edgar.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -28,6 +28,7 @@ from src.common import (  # noqa: E402
     DEFAULT_DB_PATH,
     DEFAULT_START_DATE,
     DEFAULT_TICKERS,
+    EXCLUDED_FINANCIAL_DOW_TICKERS,
     classify_section_status,
     clean_narrative_text,
     get_db_connection,
@@ -53,6 +54,15 @@ XBRL_METRIC_SPEC: dict[str, tuple[list[str], str, str]] = {
             "us-gaap:SalesRevenueNet",
             "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax",
             "us-gaap:SalesRevenueGoodsNet",
+            "us-gaap:SalesRevenueServicesNet",
+        ],
+        "duration",
+        "USD",
+    ),
+    "total_revenues_gaap": (
+        [
+            "us-gaap:Revenues",
+            "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
         ],
         "duration",
         "USD",
@@ -62,6 +72,15 @@ XBRL_METRIC_SPEC: dict[str, tuple[list[str], str, str]] = {
             "us-gaap:CostOfGoodsAndServicesSold",
             "us-gaap:CostOfRevenue",
             "us-gaap:CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization",
+            "us-gaap:CostOfGoodsSold",
+        ],
+        "duration",
+        "USD",
+    ),
+    "costs_and_expenses": (
+        [
+            "us-gaap:CostsAndExpenses",
+            "us-gaap:OperatingCostsAndExpenses",
         ],
         "duration",
         "USD",
@@ -95,6 +114,14 @@ XBRL_METRIC_SPEC: dict[str, tuple[list[str], str, str]] = {
         "duration",
         "USD",
     ),
+    "pretax_income": (
+        [
+            "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+            "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+        ],
+        "duration",
+        "USD",
+    ),
     "net_income": (
         [
             "us-gaap:NetIncomeLoss",
@@ -123,6 +150,8 @@ XBRL_METRIC_SPEC: dict[str, tuple[list[str], str, str]] = {
         [
             "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
             "us-gaap:PaymentsToAcquireProductiveAssets",
+            "us-gaap:PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
+            "us-gaap:CapitalExpendituresIncurredButNotYetPaid",
         ],
         "duration",
         "USD",
@@ -158,6 +187,18 @@ def _safe_iso_date(val: Any) -> str | None:
     if not s or s.lower() == "nan" or s.lower() == "nat":
         return None
     return s[:10]
+
+
+def _extract_exact_acceptance_datetime(filing: Any) -> str | None:
+    """Resolve exact timezone-aware SEC SGML acceptance timestamp (preferred) with fallback."""
+    for attr in ("accepted_at", "reported_acceptance_datetime"):
+        try:
+            dt = getattr(filing, attr, None)
+            if dt is not None:
+                return dt.isoformat()
+        except Exception:
+            continue
+    return None
 
 
 def _classify_duration_days(days: int) -> str | None:
@@ -291,7 +332,6 @@ def _extract_xbrl_facts_for_filing(
     if df_nd.empty:
         return []
 
-    # Prioritize primary financial statements over footnote/disclosure duplicates.
     if "statement_type" in df_nd.columns:
         df_nd["_has_stmt"] = df_nd["statement_type"].notna().astype(int)
     else:
@@ -305,7 +345,6 @@ def _extract_xbrl_facts_for_filing(
         if sub.empty or not matched_tag:
             continue
 
-        # Sort deterministically: primary statement rows first, then fact_id.
         sort_cols = ["_has_stmt"]
         ascending = [False]
         if "fact_id" in sub.columns:
@@ -339,12 +378,10 @@ def _extract_xbrl_facts_for_filing(
                     continue
 
             pe_dt = date.fromisoformat(pe_str)
-            # Ignore ancient balance sheet / statement rows > 18 months older than this report.
             if (report_pe_date - pe_dt).days > 550 or (pe_dt - report_pe_date).days > 15:
                 continue
             is_comp = 0 if abs((report_pe_date - pe_dt).days) <= 10 else 1
 
-            # Normalize CapEx sign to positive cash outflow magnitude for uniform FCF = CFO - CapEx.
             if metric_name == "capex":
                 val = abs(val)
 
@@ -365,8 +402,7 @@ def _extract_xbrl_facts_for_filing(
                     "is_derived": 0,
                 }
 
-            # For Q1 10-Q cash flow metrics, a ~90-day duration is BOTH Q1 discrete and Q1 YTD.
-            # Store DURATION_YTD alongside DURATION_Q so Q2 can uniformly subtract Q1 YTD.
+            # Q1 10-Q cash flows (~90d) are both discrete Q1 and YTD Q1.
             if (
                 metric_name in CASH_FLOW_METRICS
                 and form_type.startswith("10-Q")
@@ -379,8 +415,8 @@ def _extract_xbrl_facts_for_filing(
                     ytd_row["period_type"] = "DURATION_YTD"
                     extracted[ytd_key] = ytd_row
 
-    # Deterministic derived metrics when standard GAAP tags are omitted by the filer:
-    # 1) Gross Profit = Revenue - Cost of Revenue (e.g., CAT)
+    # Deterministic derived metrics when standard GAAP subtotals are omitted by the filer:
+    # 1) Gross Profit = Revenue - Cost of Revenue (e.g., CAT, DIS, BA, WMT)
     rev_keys = [(pe, pt) for (m, pe, pt) in extracted if m == "revenue"]
     for pe, pt in rev_keys:
         if ("gross_profit", pe, pt) not in extracted and ("cost_of_revenue", pe, pt) in extracted:
@@ -401,11 +437,15 @@ def _extract_xbrl_facts_for_filing(
                 "is_derived": 1,
             }
 
-    # 2) Operating Income = Gross Profit - SG&A - R&D when OperatingIncomeLoss is absent (e.g., JNJ)
-    gp_keys = [(pe, pt) for (m, pe, pt) in extracted if m == "gross_profit"]
-    for pe, pt in gp_keys:
+    # 2) Operating Income fallbacks when us-gaap:OperatingIncomeLoss is absent:
+    #    (a) GrossProfit - SG&A - R&D (e.g., JNJ, MRK)
+    #    (b) Total Revenues - CostsAndExpenses (e.g., DIS, CVX)
+    #    (c) Pretax Income last-resort proxy (explicitly tagged DERIVED:PretaxIncome)
+    for pe, pt in rev_keys:
+        if ("operating_income", pe, pt) in extracted:
+            continue
         if (
-            ("operating_income", pe, pt) not in extracted
+            ("gross_profit", pe, pt) in extracted
             and ("sga_expense", pe, pt) in extracted
             and ("rd_expense", pe, pt) in extracted
         ):
@@ -426,20 +466,45 @@ def _extract_xbrl_facts_for_filing(
                 "is_comparative": gp_row["is_comparative"],
                 "is_derived": 1,
             }
+        elif ("costs_and_expenses", pe, pt) in extracted:
+            tot_rev = extracted.get(("total_revenues_gaap", pe, pt)) or extracted[("revenue", pe, pt)]
+            ce_row = extracted[("costs_and_expenses", pe, pt)]
+            extracted[("operating_income", pe, pt)] = {
+                "accession_number": accession_number,
+                "cik": cik,
+                "filing_date": filing_date,
+                "period_start_date": tot_rev["period_start_date"],
+                "period_end_date": pe,
+                "period_type": pt,
+                "metric_name": "operating_income",
+                "xbrl_tag": f"DERIVED:{tot_rev['xbrl_tag']}-{ce_row['xbrl_tag']}",
+                "value": tot_rev["value"] - ce_row["value"],
+                "unit": tot_rev["unit"],
+                "is_comparative": tot_rev["is_comparative"],
+                "is_derived": 1,
+            }
+        elif ("pretax_income", pe, pt) in extracted:
+            pt_row = extracted[("pretax_income", pe, pt)]
+            extracted[("operating_income", pe, pt)] = {
+                "accession_number": accession_number,
+                "cik": cik,
+                "filing_date": filing_date,
+                "period_start_date": pt_row["period_start_date"],
+                "period_end_date": pe,
+                "period_type": pt,
+                "metric_name": "operating_income",
+                "xbrl_tag": f"DERIVED:PretaxIncome({pt_row['xbrl_tag']})",
+                "value": pt_row["value"],
+                "unit": pt_row["unit"],
+                "is_comparative": pt_row["is_comparative"],
+                "is_derived": 1,
+            }
 
     return list(extracted.values())
 
 
 def standardize_ytd_cash_flows(conn: sqlite3.Connection, cik: str | None = None) -> int:
-    """Derive discrete quarterly operating_cash_flow and capex strictly point-in-time.
-
-    SEC 10-Q cash flow statements report cumulative YTD flows (3M in Q1, 6M in Q2, 9M in Q3).
-    For each filing f at filing_date t:
-      - Q1: discrete Q1 == Q1 YTD (already stored as DURATION_Q and DURATION_YTD)
-      - Q2: discrete Q2 == YTD_Q2 - prior PiT same-FY YTD_Q1 (where prior.filing_date < f.filing_date)
-      - Q3: discrete Q3 == YTD_Q3 - prior PiT same-FY YTD_Q2 (where prior.filing_date < f.filing_date)
-      - 10-K (FY): discrete Q4 == FY - prior PiT same-FY YTD_Q3 (stored as DURATION_Q audit row)
-    """
+    """Derive discrete quarterly operating_cash_flow and capex strictly point-in-time."""
     where_clause = "WHERE f.cik = ?" if cik else ""
     params = (cik,) if cik else ()
     filings = conn.execute(
@@ -475,7 +540,6 @@ def standardize_ytd_cash_flows(conn: sqlite3.Connection, cik: str | None = None)
         else:
             continue
 
-        # Find strictly prior point-in-time filing for the same fiscal year & prior quarter.
         prior_filing = conn.execute(
             """
             SELECT accession_number, period_end_date, filing_date
@@ -569,23 +633,41 @@ def ingest_universe(
     start_date: str = DEFAULT_START_DATE,
     db_path: Path = DEFAULT_DB_PATH,
     force_refresh: bool = False,
-    pause_seconds: float = 0.15,
-) -> dict[str, int]:
+    pause_seconds: float = 0.06,
+    allow_financials: bool = False,
+) -> dict[str, Any]:
     """Ingest 10-K/10-Q filings for the target tickers into SQLite."""
+    excluded_hit = [t for t in tickers if t.upper() in EXCLUDED_FINANCIAL_DOW_TICKERS]
+    if excluded_hit and not allow_financials:
+        raise ValueError(
+            f"Excluded Dow financial ticker(s) {excluded_hit} cannot be ingested without --allow-financials."
+        )
+
     identity = get_edgar_identity()
     set_identity(identity)
-    print(f"[Phase 1] Using SEC EDGAR identity: {identity}")
-    print(f"[Phase 1] Database: {db_path}")
-    print(f"[Phase 1] Universe: {', '.join(tickers)} | Filing date >= {start_date}")
+    print(f"[Phase 1 v2] Using SEC EDGAR identity: {identity}")
+    print(f"[Phase 1 v2] Database: {db_path}")
+    print(
+        f"[Phase 1 v2] Universe ({len(tickers)} non-financial tickers): {', '.join(tickers)} "
+        f"| Excluded Financials: {', '.join(EXCLUDED_FINANCIAL_DOW_TICKERS)} | Filing date >= {start_date}"
+    )
 
     conn = get_db_connection(db_path)
     init_db(conn)
 
-    stats = {"ingested": 0, "skipped": 0, "errors": 0, "derived_cf": 0}
+    stats: dict[str, Any] = {
+        "discovered": 0,
+        "ingested": 0,
+        "skipped": 0,
+        "timestamps_refreshed": 0,
+        "errors": 0,
+        "derived_cf": 0,
+        "discovered_by_ticker": {},
+    }
 
-    for ticker in tickers:
+    for idx_t, ticker in enumerate(tickers, start=1):
         ticker_u = ticker.upper().strip()
-        print(f"\n[Phase 1] Fetching company profile & filings for {ticker_u}...")
+        print(f"\n[Phase 1 v2] ({idx_t}/{len(tickers)}) Fetching company & filings for {ticker_u}...")
         company = Company(ticker_u)
         cik = f"{int(company.cik):010d}"
         fye_mmdd = str(getattr(company, "fiscal_year_end", "") or "").zfill(4) or None
@@ -613,28 +695,39 @@ def ingest_universe(
             filing_date=f"{start_date}:",
             amendments=False,
         )
-        print(f"  Found {len(filings)} non-amended 10-K/10-Q filings for {ticker_u} (CIK {cik})")
+        valid_filings = [f for f in filings if str(f.form) in {"10-K", "10-Q"}]
+        stats["discovered"] += len(valid_filings)
+        stats["discovered_by_ticker"][ticker_u] = len(valid_filings)
+        print(f"  Found {len(valid_filings)} non-amended 10-K/10-Q filings for {ticker_u} (CIK {cik}, SIC {sic})")
 
-        for filing in filings:
+        for filing in valid_filings:
             accn = str(filing.accession_no)
             form_type = str(filing.form)
-            if form_type not in {"10-K", "10-Q"}:
-                continue
 
             if not force_refresh:
                 existing = conn.execute(
-                    "SELECT parse_status FROM filings WHERE accession_number = ?",
+                    "SELECT parse_status, acceptance_datetime FROM filings WHERE accession_number = ?",
                     (accn,),
                 ).fetchone()
                 if existing and existing["parse_status"] in {"OK", "PARTIAL"}:
+                    # Upgrade v1 UTC-labeled reported timestamp to exact SGML accepted_at (-05:00/-04:00)
+                    cur_acc = existing["acceptance_datetime"] or ""
+                    if not cur_acc or cur_acc.endswith("+00:00"):
+                        exact_dt = _extract_exact_acceptance_datetime(filing)
+                        if exact_dt and exact_dt != cur_acc:
+                            conn.execute(
+                                "UPDATE filings SET acceptance_datetime = ? WHERE accession_number = ?",
+                                (exact_dt, accn),
+                            )
+                            conn.commit()
+                            stats["timestamps_refreshed"] += 1
                     stats["skipped"] += 1
                     continue
 
             filing_date_str = _safe_iso_date(filing.filing_date)
             period_end_str = _safe_iso_date(getattr(filing, "report_date", None))
             edgar_url = str(getattr(filing, "filing_url", "") or "")
-            acc_dt_raw = getattr(filing, "reported_acceptance_datetime", None)
-            acceptance_dt = acc_dt_raw.isoformat() if acc_dt_raw is not None else None
+            acceptance_dt = _extract_exact_acceptance_datetime(filing)
 
             try:
                 xb = filing.xbrl()
@@ -649,7 +742,6 @@ def ingest_universe(
                 fy, fp = _infer_fiscal_period_and_year(form_type, period_end_str, fye_mmdd, entity_info)
                 lag_days = (date.fromisoformat(filing_date_str) - date.fromisoformat(period_end_str)).days
 
-                # Extract narrative sections from TenK / TenQ object
                 obj = filing.obj()
                 sections_data: dict[str, dict[str, Any]] = {}
                 for sec_type in ("MDA", "RISK_FACTORS"):
@@ -667,7 +759,6 @@ def ingest_universe(
                         "clean_text": clean_txt if clean_txt else None,
                     }
 
-                # Extract XBRL financial facts
                 xbrl_rows = (
                     _extract_xbrl_facts_for_filing(
                         xb=xb,
@@ -776,11 +867,11 @@ def ingest_universe(
                 conn.commit()
                 stats["ingested"] += 1
                 print(
-                    f"  [OK] {ticker_u} {form_type:4s} FY{fy} {fp:2s} | "
-                    f"period_end={period_end_str} filing_date={filing_date_str} (lag={lag_days:2d}d) | "
+                    f"  [{parse_status:7s}] {ticker_u:4s} {form_type:4s} FY{fy} {fp:2s} | "
+                    f"pe={period_end_str} fd={filing_date_str} acc={str(acceptance_dt)[:16]} | "
                     f"MDA={sections_data['MDA']['clean_word_count']:5d}w ({sections_data['MDA']['section_status']}) | "
                     f"RF={sections_data['RISK_FACTORS']['clean_word_count']:5d}w ({sections_data['RISK_FACTORS']['section_status']}) | "
-                    f"XBRL={len(xbrl_rows):2d} facts"
+                    f"XBRL={len(xbrl_rows):2d}"
                 )
             except Exception as exc:
                 stats["errors"] += 1
@@ -807,26 +898,26 @@ def ingest_universe(
             if pause_seconds > 0:
                 time.sleep(pause_seconds)
 
-        # Standardize 10-Q YTD operating cash flow & CapEx into discrete quarterly flows (strict PiT)
         derived = standardize_ytd_cash_flows(conn, cik=cik)
         stats["derived_cf"] += derived
-        print(f"  Standardized {derived} discrete quarterly CFO/CapEx rows from YTD flows for {ticker_u}")
+        print(f"  Standardized {derived} discrete quarterly CFO/CapEx rows for {ticker_u}")
 
     conn.close()
     print(
-        f"\n[Phase 1 Complete] ingested={stats['ingested']}, skipped={stats['skipped']}, "
+        f"\n[Phase 1 v2 Complete] discovered={stats['discovered']}, ingested={stats['ingested']}, "
+        f"skipped_cached={stats['skipped']} (timestamps_upgraded={stats['timestamps_refreshed']}), "
         f"errors={stats['errors']}, derived_discrete_cf={stats['derived_cf']}"
     )
     return stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 1: Ingest SEC EDGAR 10-K/10-Q filings into SQLite.")
+    parser = argparse.ArgumentParser(description="Phase 1 (v2): Ingest SEC EDGAR 10-K/10-Q filings into SQLite.")
     parser.add_argument(
         "--tickers",
         type=str,
         default=",".join(DEFAULT_TICKERS),
-        help="Comma-separated list of US equity tickers (default: AAPL,MSFT,NVDA,JNJ,CAT)",
+        help="Comma-separated list of US equity tickers (default: 26 non-financial Dow 30 tickers)",
     )
     parser.add_argument(
         "--start-date",
@@ -845,6 +936,11 @@ def main() -> None:
         action="store_true",
         help="Re-fetch and overwrite already-ingested filings.",
     )
+    parser.add_argument(
+        "--allow-financials",
+        action="store_true",
+        help="Override non-financial Dow universe guardrail.",
+    )
     args = parser.parse_args()
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
     ingest_universe(
@@ -852,6 +948,7 @@ def main() -> None:
         start_date=args.start_date,
         db_path=args.db,
         force_refresh=args.force_refresh,
+        allow_financials=args.allow_financials,
     )
 
 

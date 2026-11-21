@@ -1,4 +1,4 @@
-"""Shared constants, SQLite helpers, and deterministic text cleaning utilities."""
+"""Shared constants, SQLite helpers, v2 universe definitions, and deterministic text cleaning."""
 
 from __future__ import annotations
 
@@ -17,8 +17,25 @@ SCHEMA_PATH = PROJECT_ROOT / "sql" / "schema.sql"
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "edgar_divergence.db"
 DEFAULT_CACHE_DIR = PROJECT_ROOT / ".edgar_cache"
 DEFAULT_REPORT_PATH = PROJECT_ROOT / "outputs" / "divergence_report.xlsx"
+DEFAULT_CHARTS_DIR = PROJECT_ROOT / "outputs" / "charts"
 
-DEFAULT_TICKERS: list[str] = ["AAPL", "MSFT", "NVDA", "JNJ", "CAT"]
+# v2 Universe: 26 non-financial Dow 30 tickers across 2022-2026.
+# Comprises all 25 current non-financial Dow 30 constituents plus INTC (Dow 30 member
+# through Nov 2024 when replaced by NVDA).
+DOW_26_NON_FINANCIAL_TICKERS: tuple[str, ...] = (
+    "AAPL", "AMGN", "AMZN", "BA", "CAT",
+    "CRM", "CSCO", "CVX", "DIS", "HD",
+    "HON", "IBM", "INTC", "JNJ", "KO",
+    "MCD", "MMM", "MRK", "MSFT", "NKE",
+    "NVDA", "PG", "SHW", "UNH", "VZ",
+    "WMT",
+)
+
+# Explicitly excluded Dow 30 Financials / Banks / Insurers / Payment Networks
+# due to structurally non-comparable balance-sheet and operating-cash-flow accounting.
+EXCLUDED_FINANCIAL_DOW_TICKERS: tuple[str, ...] = ("AXP", "GS", "JPM", "TRV", "V")
+
+DEFAULT_TICKERS: list[str] = list(DOW_26_NON_FINANCIAL_TICKERS)
 DEFAULT_START_DATE = "2022-01-01"
 DEFAULT_EDGAR_IDENTITY = "AaryanResearch research@example.com"
 
@@ -29,6 +46,7 @@ NO_MATERIAL_CHANGE_RE = re.compile(
     r"(?:no\s+material\s+changes?\s+(?:from|to|in)\s+(?:the\s+)?risk\s+factors"
     r"|risk\s+factors\s+(?:previously\s+disclosed|set\s+forth).*?have\s+not\s+materially\s+changed"
     r"|there\s+have\s+been\s+no\s+material\s+changes\s+to\s+our\s+risk\s+factors"
+    r"|no\s+significant\s+changes?\s+(?:from|to|in)\s+(?:the\s+)?risk\s+factors"
     r"|none\s+to\s+report"
     r"|not\s+applicable)",
     re.IGNORECASE | re.DOTALL,
@@ -79,9 +97,22 @@ def get_db_connection(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connecti
 
 
 def init_db(conn: sqlite3.Connection, schema_path: Path = SCHEMA_PATH) -> None:
-    """Apply sql/schema.sql idempotently."""
+    """Apply sql/schema.sql idempotently and migrate v1 -> v2 columns if needed."""
     ddl = schema_path.read_text(encoding="utf-8")
     conn.executescript(ddl)
+
+    # Safe idempotent v1 -> v2 column migrations on existing databases
+    existing_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(divergence_signals)").fetchall()
+    }
+    migrations = [
+        ("avg_total_assets", "REAL"),
+        ("accrual_ratio", "REAL"),
+        ("winsor_p05_p95_applied", "INTEGER NOT NULL DEFAULT 1"),
+    ]
+    for col, col_def in migrations:
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE divergence_signals ADD COLUMN {col} {col_def};")
     conn.commit()
 
 
@@ -102,7 +133,6 @@ def _is_numeric_table_line(line: str) -> bool:
     stripped = line.strip()
     if not stripped:
         return False
-    # Box-drawing or pipe-heavy table borders/rows
     if stripped.count("|") >= 2 or re.match(r"^[\-\+\=\|\─\━\│\┌\┐\└\┘\├\┤\┬\┴\┼\s]+$", stripped):
         return True
     non_ws = re.sub(r"\s+", "", stripped)
@@ -110,7 +140,6 @@ def _is_numeric_table_line(line: str) -> bool:
         return False
     digits = sum(ch.isdigit() for ch in non_ws)
     letters = sum(ch.isalpha() for ch in non_ws)
-    # Exclude lines dominated by numeric figures (e.g., financial schedule rows)
     if digits >= 4 and (digits / len(non_ws)) > 0.25:
         return True
     if digits >= 6 and letters < digits:
@@ -137,7 +166,6 @@ def clean_narrative_text(raw_text: str | None) -> str:
                     table.decompose()
         text = soup.get_text("\n")
 
-    # Unicode NFKC + ASCII punctuation normalization
     text = unicodedata.normalize("NFKC", text)
     text = (
         text.replace("\u2019", "'")
@@ -161,7 +189,6 @@ def clean_narrative_text(raw_text: str | None) -> str:
         cleaned_lines.append(s)
 
     joined = "\n".join(cleaned_lines)
-    # Collapse excessive internal whitespace while preserving line breaks
     joined = re.sub(r"[ \t]+", " ", joined)
     return joined.strip()
 
