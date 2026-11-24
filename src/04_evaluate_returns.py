@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Phase 4 (v2.1): Look-Ahead-Free Post-Filing Excess Return Evaluation (SPY & GICS Sector-ETF)
-with Pooled and Quarterly Fama-MacBeth Cross-Sectional Rank IC Validation.
+"""Phase 4 (v2.2): Look-Ahead-Free Post-Filing Excess Return Evaluation (SPY & GICS Sector-ETF)
+with Pooled and Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat) and PIT vs. Ex-Post Quintiles.
 
 Using yfinance adjusted closes vs. SPY and SPDR GICS Sector ETFs (XLK, XLV, XLI, XLP, XLY,
 XLE, XLC, XLB), measures forward excess returns (+5d, +21d, +63d trading days) anchored
@@ -8,12 +8,17 @@ strictly AFTER each filing's SEC acceptance_datetime (15:30 ET execution cutoff:
 at/after 15:30 ET or on non-trading days anchor at the NEXT trading day's close -> zero
 intraday/same-day lookahead leakage).
 
-Computes both:
+Computes:
   1. Pooled Spearman Rank IC, t-statistics, and p-values (vs. SPY and vs. GICS Sector ETF).
-  2. Quarterly Fama-MacBeth Cross-Sectional Rank IC (grouped by calendar filing quarter,
-     requiring n >= 10 filings/quarter) reporting time-series mean quarterly IC, Fama-MacBeth
-     t-stat (df = Q - 1), two-sided p-value, and expected-sign quarterly hit rate — directly
-     addressing earnings-season clustering and overlapping +63d return windows.
+  2. Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat), grouped by calendar filing
+     quarter (requiring n >= 10 filings/quarter), reporting time-series mean quarterly IC,
+     Student-t statistic (df = Q - 1), two-sided p-value, and expected-sign quarterly hit rate.
+     This uses Fama-MacBeth-style time-series inference on quarterly cross-sectional Spearman
+     Rank ICs to address earnings-season clustering—not a multivariate Fama-MacBeth (1973)
+     cross-sectional OLS regression.
+  3. Both descriptive full-sample `ex_post_quintile` sorts (non-tradable) and strictly
+     point-in-time `pit_quintile` sorts computed exclusively from filings with strictly earlier
+     `acceptance_datetime` after an initial 25-filing burn-in (earlier filings marked null).
 
 Persists results to SQLite (return_evaluations & validation_summary) and generates
 publication-grade matplotlib charts in outputs/charts/.
@@ -59,6 +64,7 @@ ET_TZ = ZoneInfo("America/New_York")
 PRE_CLOSE_CUTOFF_ET = dt_time(15, 30)  # 30-min execution buffer before 16:00 ET close
 HORIZONS = (5, 21, 63)
 MIN_QUARTER_OBS = 10
+PIT_QUINTILE_BURN_IN = 25
 PRICES_CACHE_PATH = PROJECT_ROOT / "data" / "prices_adj_close.csv"
 
 QUINTILE_LABELS = ["Q1_BULLISH", "Q2", "Q3_MID", "Q4", "Q5_BEARISH"]
@@ -283,7 +289,7 @@ def compute_spearman_stats(x_vals: list[float], y_vals: list[float]) -> dict[str
     return {"n": n, "ic": ic, "t_stat": t_stat, "p_value": pval}
 
 
-def compute_fama_macbeth_quarterly_ic(
+def compute_quarterly_cross_sectional_ic(
     df: pd.DataFrame,
     signal_col: str,
     ret_col: str,
@@ -291,7 +297,11 @@ def compute_fama_macbeth_quarterly_ic(
     quarter_col: str = "filing_quarter",
     min_quarter_obs: int = MIN_QUARTER_OBS,
 ) -> dict[str, Any]:
-    """Compute Fama-MacBeth (1973) time-series inference over quarterly cross-sectional Rank ICs.
+    """Compute Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat).
+
+    Uses Fama-MacBeth-style time-series inference on quarterly cross-sectional Spearman Rank ICs
+    to address earnings-season clustering—not a multivariate Fama-MacBeth (1973) cross-sectional
+    OLS regression.
 
     Procedure:
       1. Group scored filings by calendar filing quarter (e.g., '2024-Q2').
@@ -398,8 +408,16 @@ def compute_fama_macbeth_quarterly_ic(
     }
 
 
-def assign_divergence_quintiles(scores: pd.Series) -> pd.Series:
-    """Deterministically assign 5 ascending equal-frequency quintiles on D = F - T.
+# Backward-compatible alias
+compute_fama_macbeth_quarterly_ic = compute_quarterly_cross_sectional_ic
+
+
+def assign_ex_post_divergence_quintiles(scores: pd.Series) -> pd.Series:
+    """Deterministically assign full-sample ex-post quintiles (`ex_post_quintile`) on D = F - T.
+
+    Descriptive full-sample cross-sectional sort ONLY (uses full-sample `pd.qcut` ranks and
+    therefore is NOT a tradable historical strategy; use `assign_pit_divergence_quintiles`
+    for strictly point-in-time historical evaluation).
 
     Mapping:
       - Q1_BULLISH: lowest / most negative D = F - T (Tone > Fundamentals; Bullish Divergence)
@@ -407,12 +425,103 @@ def assign_divergence_quintiles(scores: pd.Series) -> pd.Series:
       - Q5_BEARISH: highest / most positive D = F - T (Fundamentals > Tone; Bearish Divergence)
     """
     valid = scores.dropna()
-    out = pd.Series(index=scores.index, dtype="object")
+    out = pd.Series([None] * len(scores), index=scores.index, dtype="object")
     if len(valid) < 5:
         return out
     ranks = valid.rank(method="first")
     bins = pd.qcut(ranks, q=5, labels=QUINTILE_LABELS)
     out.loc[valid.index] = bins.astype(str)
+    return out
+
+
+# Backward-compatible alias
+assign_divergence_quintiles = assign_ex_post_divergence_quintiles
+
+
+def _parse_pit_timestamp_utc(acceptance_dt: Any, filing_date_val: Any = None) -> pd.Timestamp | None:
+    """Parse SEC acceptance_datetime (or filing_date fallback) into a canonical UTC Timestamp."""
+    if acceptance_dt is not None and not (isinstance(acceptance_dt, float) and math.isnan(acceptance_dt)):
+        s = str(acceptance_dt).strip()
+        if s:
+            raw = s.replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(raw)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ET_TZ)
+            return pd.Timestamp(parsed.astimezone(timezone.utc))
+    if filing_date_val is not None and not (isinstance(filing_date_val, float) and math.isnan(filing_date_val)):
+        s = str(filing_date_val).strip()
+        if s:
+            d = date.fromisoformat(s[:10])
+            parsed = datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=ET_TZ)
+            return pd.Timestamp(parsed.astimezone(timezone.utc))
+    return None
+
+
+def assign_pit_divergence_quintiles(
+    df: pd.DataFrame,
+    score_col: str = "divergence_score",
+    timestamp_col: str = "acceptance_datetime",
+    filing_date_col: str = "filing_date",
+    burn_in: int = PIT_QUINTILE_BURN_IN,
+) -> pd.Series:
+    """Assign strictly point-in-time `pit_quintile` using ONLY filings with strictly earlier acceptance_datetime.
+
+    Procedure (zero future leakage):
+      1. Canonicalize each filing's `acceptance_datetime` to UTC (falling back to end-of-day
+         `filing_date` ET only if timestamp is missing).
+      2. Process unique timestamps in strictly ascending chronological order.
+      3. For a filing at timestamp `t`, compute empirical 20th/40th/60th/80th percentile cutoffs
+         exclusively over scored filings with timestamp STRICTLY `< t`.
+      4. If fewer than `burn_in` (default 25) strictly earlier scored filings exist, mark `None`.
+      5. Otherwise map `score <= q20 -> Q1_BULLISH`, `<= q40 -> Q2`, `<= q60 -> Q3_MID`,
+         `<= q80 -> Q4`, `> q80 -> Q5_BEARISH`, then append timestamp `t`'s scores to the
+         historical pool ONLY AFTER all filings at timestamp `t` have been scored.
+    """
+    out = pd.Series([None] * len(df), index=df.index, dtype="object")
+    if df.empty or score_col not in df.columns:
+        return out
+
+    has_ts_col = timestamp_col in df.columns
+    has_fd_col = filing_date_col in df.columns
+
+    buckets_by_ts: dict[pd.Timestamp, list[tuple[Any, float]]] = {}
+    for idx, row in df.iterrows():
+        raw_score = row[score_col]
+        if raw_score is None or pd.isna(raw_score):
+            continue
+        score = float(raw_score)
+        if math.isnan(score):
+            continue
+        ts = _parse_pit_timestamp_utc(
+            row[timestamp_col] if has_ts_col else None,
+            row[filing_date_col] if has_fd_col else None,
+        )
+        if ts is None:
+            continue
+        buckets_by_ts.setdefault(ts, []).append((idx, score))
+
+    prior_scores: list[float] = []
+    for ts in sorted(buckets_by_ts.keys()):
+        group = buckets_by_ts[ts]
+        if len(prior_scores) >= burn_in:
+            q20, q40, q60, q80 = np.quantile(
+                np.asarray(prior_scores, dtype=np.float64),
+                [0.2, 0.4, 0.6, 0.8],
+            )
+            for idx, score in group:
+                if score <= q20:
+                    out.at[idx] = QUINTILE_LABELS[0]
+                elif score <= q40:
+                    out.at[idx] = QUINTILE_LABELS[1]
+                elif score <= q60:
+                    out.at[idx] = QUINTILE_LABELS[2]
+                elif score <= q80:
+                    out.at[idx] = QUINTILE_LABELS[3]
+                else:
+                    out.at[idx] = QUINTILE_LABELS[4]
+        for _, score in group:
+            prior_scores.append(score)
+
     return out
 
 
@@ -456,7 +565,7 @@ def _generate_charts(
     slate = "#475569"
 
     # -------------------------------------------------------------------------
-    # CHART 1: Divergence Quintile Bucket Forward Excess Returns + Spearman IC
+    # CHART 1: Ex-Post Descriptive Divergence Quintile Excess Returns + Rank IC
     # -------------------------------------------------------------------------
     fig, ax = plt.subplots(figsize=(11.5, 6.2), dpi=300)
     x = np.arange(len(QUINTILE_LABELS))
@@ -468,7 +577,7 @@ def _generate_charts(
         col = f"excess_ret_{h}d"
         means = []
         for q in QUINTILE_LABELS:
-            sub = eval_df[eval_df["divergence_bucket"] == q][col].dropna()
+            sub = eval_df[eval_df["ex_post_quintile"] == q][col].dropna()
             means.append(float(sub.mean()) * 100.0 if len(sub) else 0.0)
         bars = ax.bar(
             x + (idx_h - 1) * width,
@@ -506,9 +615,9 @@ def _generate_charts(
     ax.set_xticklabels(pretty_q, fontsize=9.0, fontweight="bold", color="#1E293B")
     ax.set_ylabel("Mean Post-Filing Excess Return vs. SPY (%)", fontsize=10.5, fontweight="bold", color=navy)
     ax.set_title(
-        "Post-Filing Forward Excess Returns vs. SPY by Quantamental Divergence Quintile (D = F - T)\n"
-        "26 Non-Financial Dow 30 Tickers (2022–2026) | Strictly Anchored After SEC acceptance_datetime",
-        fontsize=11.8,
+        "Post-Filing Forward Excess Returns vs. SPY by Ex-Post Divergence Quintile (ex_post_quintile, D = F - T)\n"
+        "26 Non-Financial Dow 30 (2022–2026) | Descriptive Full-Sample Sort Only (Non-Tradable) | Anchored After acceptance_datetime",
+        fontsize=10.8,
         fontweight="bold",
         color=navy,
         pad=14,
@@ -518,7 +627,7 @@ def _generate_charts(
     ax.spines["right"].set_visible(False)
     ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9)
 
-    # Embedded IC callout box with explicit sign convention (Pooled + FM Quarterly)
+    # Embedded IC callout box with explicit sign convention (Pooled + Quarterly Cross-Sectional Rank IC)
     ic_lines = [
         "Spearman Rank IC (D = F - T vs. SPY Excess Ret)",
         "Negative IC = Higher Bearish Div. underperforms:",
@@ -527,7 +636,7 @@ def _generate_charts(
         st = ic_summary[("SPY", "divergence_score", h)]
         fm = fm_summary[("SPY", "divergence_score", h)]
         if st["ic"] is not None:
-            fm_part = f" | FM Qtr: {fm['mean_ic']:+.4f} (t={fm['t_stat']:+.2f}, Q={fm['n_quarters']})" if fm["mean_ic"] is not None else ""
+            fm_part = f" | Qtr CS: {fm['mean_ic']:+.4f} (t={fm['t_stat']:+.2f}, Q={fm['n_quarters']})" if fm["mean_ic"] is not None else ""
             ic_lines.append(
                 f"  +{h:2d}d: Pooled {st['ic']:+.4f} (t={st['t_stat']:+.2f}){fm_part}"
             )
@@ -548,13 +657,13 @@ def _generate_charts(
     ax.set_ylim(ymin - 0.8, ymax + 1.85)
     fig.tight_layout()
     chart1_path = charts_dir / "bucket_excess_returns.png"
-    fig.savefig(chart1_path, dpi=300)
+    fig.savefig(chart1_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
     # -------------------------------------------------------------------------
-    # CHART 2 (v2.1): 2x2 Side-by-Side SPY vs. Sector-ETF & Pooled vs. Quarterly Fama-MacBeth
+    # CHART 2 (v2.2): 2x2 Side-by-Side SPY vs. Sector-ETF & Pooled vs. Quarterly Cross-Sectional Rank IC
     # -------------------------------------------------------------------------
-    fig, axes = plt.subplots(2, 2, figsize=(15.0, 10.2), dpi=300)
+    fig, axes = plt.subplots(2, 2, figsize=(15.2, 10.4), dpi=300)
     comp_specs = [
         ("divergence_score", "Divergence\n(D = F - T)"),
         ("fundamentals_score", "Fundamentals\n(F-Score)"),
@@ -567,8 +676,8 @@ def _generate_charts(
     series_cfg = [
         ("Pooled (vs. SPY)", navy, lambda k, h: (ic_summary[("SPY", k, h)]["ic"], ic_summary[("SPY", k, h)]["p_value"])),
         ("Pooled (vs. Sector-ETF)", teal, lambda k, h: (ic_summary[("SECTOR_ETF", k, h)]["ic"], ic_summary[("SECTOR_ETF", k, h)]["p_value"])),
-        ("FM Quarterly (vs. SPY)", amber, lambda k, h: (fm_summary[("SPY", k, h)]["mean_ic"], fm_summary[("SPY", k, h)]["p_value"])),
-        ("FM Quarterly (vs. Sector-ETF)", violet, lambda k, h: (fm_summary[("SECTOR_ETF", k, h)]["mean_ic"], fm_summary[("SECTOR_ETF", k, h)]["p_value"])),
+        ("Qtr Cross-Sec (vs. SPY)", amber, lambda k, h: (fm_summary[("SPY", k, h)]["mean_ic"], fm_summary[("SPY", k, h)]["p_value"])),
+        ("Qtr Cross-Sec (vs. Sector-ETF)", violet, lambda k, h: (fm_summary[("SECTOR_ETF", k, h)]["mean_ic"], fm_summary[("SECTOR_ETF", k, h)]["p_value"])),
     ]
 
     horizon_axes = [(5, axes[0, 0]), (21, axes[0, 1]), (63, axes[1, 0])]
@@ -615,9 +724,9 @@ def _generate_charts(
         ax_h.set_xticklabels([lbl for _, lbl in comp_specs], fontsize=8.4, color="#1E293B")
         ax_h.set_ylabel("Spearman Rank IC", fontsize=9.5, fontweight="bold", color=navy)
         ax_h.set_title(
-            f"+{h}d Horizon: Pooled (N={n_pool}) vs. Quarterly Fama-MacBeth (Q={q_cnt}, n>=10)\n"
+            f"+{h}d Horizon: Pooled (N={n_pool}) vs. Quarterly Cross-Sectional Rank IC (Q={q_cnt}, n>=10)\n"
             f"SPY-Adjusted vs. GICS Sector-ETF-Adjusted (* p<0.05, ** p<0.01)",
-            fontsize=10.0,
+            fontsize=9.5,
             fontweight="bold",
             color=navy,
         )
@@ -628,7 +737,7 @@ def _generate_charts(
         hi = max(all_vals + [0.05])
         ax_h.set_ylim(lo - 0.045, hi + 0.045)
         if h == 5:
-            ax_h.legend(loc="lower left", ncol=2, frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.0)
+            ax_h.legend(loc="lower left", ncol=2, frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=7.8)
 
     # Bottom-Right Panel: Deterministic Signal Regime Mean +63d Excess Return (SPY vs. Sector-ETF)
     ax_reg = axes[1, 1]
@@ -662,7 +771,7 @@ def _generate_charts(
     ax_reg.set_title(
         "Deterministic Signal Regime Mean +63d Excess Return\n"
         "SPY-Adjusted vs. GICS Sector-ETF-Adjusted (BULLISH: D<=-1, T>0 | BEARISH: D>=+1, T<0)",
-        fontsize=9.6,
+        fontsize=9.5,
         fontweight="bold",
         color=navy,
     )
@@ -674,14 +783,14 @@ def _generate_charts(
     ax_reg.set_ylim(y2_min - 1.0, y2_max + 1.4)
 
     fig.suptitle(
-        "v2.1 Econometric Validation: SPY vs. GICS Sector-ETF & Pooled vs. Quarterly Fama-MacBeth Rank IC\n"
+        "v2.2 Econometric Validation: SPY vs. GICS Sector-ETF | Pooled vs. Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat)\n"
         "26 Non-Financial Dow 30 Equities | Expected IC < 0 for D = F - T, Accrual Ratio, MD&A Drift; > 0 for T-Score",
-        fontsize=12.2,
+        fontsize=11.0,
         fontweight="bold",
         color=navy,
-        y=0.995,
+        y=0.992,
     )
-    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    fig.tight_layout(rect=[0, 0, 1, 0.948])
     chart2_path = charts_dir / "signal_ic_and_regimes.png"
     fig.savefig(chart2_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -957,9 +1066,17 @@ def evaluate_post_filing_returns(
         eval_rows.append(rec)
 
     eval_df = pd.DataFrame(eval_rows)
-    eval_df["divergence_bucket"] = assign_divergence_quintiles(eval_df["divergence_score"])
+    eval_df["ex_post_quintile"] = assign_ex_post_divergence_quintiles(eval_df["divergence_score"])
+    eval_df["divergence_bucket"] = eval_df["ex_post_quintile"]
+    eval_df["pit_quintile"] = assign_pit_divergence_quintiles(
+        eval_df,
+        score_col="divergence_score",
+        timestamp_col="acceptance_datetime",
+        filing_date_col="filing_date",
+        burn_in=PIT_QUINTILE_BURN_IN,
+    )
 
-    # Persist return_evaluations (both SPY and GICS Sector-ETF excess returns)
+    # Persist return_evaluations (SPY & GICS Sector-ETF excess returns + ex_post_quintile & pit_quintile)
     conn.execute("DELETE FROM return_evaluations")
     for rec in eval_df.to_dict(orient="records"):
         conn.execute(
@@ -968,7 +1085,8 @@ def evaluate_post_filing_returns(
                 accession_number, run_id, ticker, form_type, period_end_date, filing_date,
                 filing_quarter, sector_etf, sector_name,
                 acceptance_datetime, acceptance_et, entry_rule, entry_date,
-                fundamentals_score, tone_score, divergence_score, divergence_regime, divergence_bucket,
+                fundamentals_score, tone_score, divergence_score, divergence_regime,
+                divergence_bucket, ex_post_quintile, pit_quintile,
                 stock_ret_5d, spy_ret_5d, excess_ret_5d, sector_ret_5d, sector_excess_ret_5d, exit_date_5d,
                 stock_ret_21d, spy_ret_21d, excess_ret_21d, sector_ret_21d, sector_excess_ret_21d, exit_date_21d,
                 stock_ret_63d, spy_ret_63d, excess_ret_63d, sector_ret_63d, sector_excess_ret_63d, exit_date_63d,
@@ -977,7 +1095,8 @@ def evaluate_post_filing_returns(
                 :accession_number, :run_id, :ticker, :form_type, :period_end_date, :filing_date,
                 :filing_quarter, :sector_etf, :sector_name,
                 :acceptance_datetime, :acceptance_et, :entry_rule, :entry_date,
-                :fundamentals_score, :tone_score, :divergence_score, :divergence_regime, :divergence_bucket,
+                :fundamentals_score, :tone_score, :divergence_score, :divergence_regime,
+                :divergence_bucket, :ex_post_quintile, :pit_quintile,
                 :stock_ret_5d, :spy_ret_5d, :excess_ret_5d, :sector_ret_5d, :sector_excess_ret_5d, :exit_date_5d,
                 :stock_ret_21d, :spy_ret_21d, :excess_ret_21d, :sector_ret_21d, :sector_excess_ret_21d, :exit_date_21d,
                 :stock_ret_63d, :spy_ret_63d, :excess_ret_63d, :sector_ret_63d, :sector_excess_ret_63d, :exit_date_63d,
@@ -987,29 +1106,43 @@ def evaluate_post_filing_returns(
             {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in rec.items()},
         )
 
-    # Compute & persist validation_summary across BOTH SPY and GICS Sector-ETF benchmarks
-    # and BOTH Pooled and Quarterly Fama-MacBeth methods.
+    # Compute & persist validation_summary across BOTH SPY and GICS Sector-ETF benchmarks,
+    # Pooled & Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat),
+    # and BOTH Ex-Post Descriptive and Strictly Point-in-Time (PIT) Quintiles.
     conn.execute("DELETE FROM validation_summary")
     summary_rows: list[dict[str, Any]] = []
     ic_summary: dict[tuple[str, str, int], dict[str, Any]] = {}
-    fm_summary: dict[tuple[str, str, int], dict[str, Any]] = {}
+    qtr_ic_summary: dict[tuple[str, str, int], dict[str, Any]] = {}
     ls_summary: dict[tuple[str, int], dict[str, Any]] = {}
+    pit_ls_summary: dict[tuple[str, int], dict[str, Any]] = {}
 
     benchmark_configs = [
-        ("SPY", "excess_ret", "RANK_IC", "FM_QUARTERLY_IC_SPY", "QUINTILE_BUCKET", "LONG_SHORT_SPREAD", "REGIME_BUCKET"),
+        (
+            "SPY",
+            "excess_ret",
+            "RANK_IC",
+            "QTR_CROSS_SEC_IC_SPY",
+            "QUINTILE_BUCKET",
+            "LONG_SHORT_SPREAD",
+            "PIT_QUINTILE_BUCKET",
+            "PIT_LONG_SHORT_SPREAD",
+            "REGIME_BUCKET",
+        ),
         (
             "SECTOR_ETF",
             "sector_excess_ret",
             "RANK_IC_SECTOR",
-            "FM_QUARTERLY_IC_SECTOR",
+            "QTR_CROSS_SEC_IC_SECTOR",
             "QUINTILE_BUCKET_SECTOR",
             "LONG_SHORT_SPREAD_SECTOR",
+            "PIT_QUINTILE_BUCKET_SECTOR",
+            "PIT_LONG_SHORT_SPREAD_SECTOR",
             "REGIME_BUCKET_SECTOR",
         ),
     ]
 
-    for bm_key, ret_prefix, grp_ic, grp_fm, grp_q, grp_ls, grp_reg in benchmark_configs:
-        # 1) Pooled Spearman Rank IC + Quarterly Fama-MacBeth Cross-Sectional Rank IC
+    for bm_key, ret_prefix, grp_ic, grp_qic, grp_q, grp_ls, grp_pit_q, grp_pit_ls, grp_reg in benchmark_configs:
+        # 1) Pooled Spearman Rank IC + Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat)
         for col_key, label, exp_sign in FACTOR_SPECS:
             for h in HORIZONS:
                 ret_col = f"{ret_prefix}_{h}d"
@@ -1037,39 +1170,39 @@ def evaluate_post_filing_returns(
                     }
                 )
 
-                fm = compute_fama_macbeth_quarterly_ic(
+                qic = compute_quarterly_cross_sectional_ic(
                     eval_df,
                     signal_col=col_key,
                     ret_col=ret_col,
                     expected_sign=exp_sign,
                     min_quarter_obs=min_quarter_obs,
                 )
-                fm_summary[(bm_key, col_key, h)] = fm
+                qtr_ic_summary[(bm_key, col_key, h)] = qic
                 summary_rows.append(
                     {
                         "run_id": run_id,
-                        "metric_group": grp_fm,
+                        "metric_group": grp_qic,
                         "benchmark": bm_key,
-                        "method": "FAMA_MACBETH_QUARTERLY",
+                        "method": "QUARTERLY_CROSS_SECTIONAL_TS",
                         "label": label,
                         "horizon_days": h,
-                        "n_obs": fm["n_obs"],
-                        "n_quarters": fm["n_quarters"],
-                        "spearman_ic": fm["mean_ic"],
-                        "t_stat": fm["t_stat"],
-                        "p_value": fm["p_value"],
+                        "n_obs": qic["n_obs"],
+                        "n_quarters": qic["n_quarters"],
+                        "spearman_ic": qic["mean_ic"],
+                        "t_stat": qic["t_stat"],
+                        "p_value": qic["p_value"],
                         "mean_excess_ret": None,
                         "median_excess_ret": None,
                         "hit_rate_pos": None,
-                        "expected_sign_hit_rate": fm["hit_rate"],
+                        "expected_sign_hit_rate": qic["hit_rate"],
                         "notes": col_key,
                         "computed_at": now_iso,
                     }
                 )
 
-        # 2) Quintile Buckets (D = F - T ascending: Q1_BULLISH -> Q5_BEARISH)
+        # 2a) Ex-Post Descriptive Quintile Buckets (ex_post_quintile: full-sample pd.qcut, non-tradable)
         for q_label in QUINTILE_LABELS:
-            sub_q = eval_df[eval_df["divergence_bucket"] == q_label]
+            sub_q = eval_df[eval_df["ex_post_quintile"] == q_label]
             for h in HORIZONS:
                 vals = sub_q[f"{ret_prefix}_{h}d"].dropna()
                 n_q = len(vals)
@@ -1078,7 +1211,7 @@ def evaluate_post_filing_returns(
                         "run_id": run_id,
                         "metric_group": grp_q,
                         "benchmark": bm_key,
-                        "method": "POOLED",
+                        "method": "EX_POST_DESCRIPTIVE",
                         "label": q_label,
                         "horizon_days": h,
                         "n_obs": n_q,
@@ -1090,14 +1223,14 @@ def evaluate_post_filing_returns(
                         "median_excess_ret": float(vals.median()) if n_q else None,
                         "hit_rate_pos": float((vals > 0).mean()) if n_q else None,
                         "expected_sign_hit_rate": None,
-                        "notes": None,
+                        "notes": "Ex-post full-sample descriptive sort only (non-tradable)",
                         "computed_at": now_iso,
                     }
                 )
 
-        # 3) Long-Short Q1_BULLISH minus Q5_BEARISH spread with Welch two-sample t-test
-        q1_df = eval_df[eval_df["divergence_bucket"] == "Q1_BULLISH"]
-        q5_df = eval_df[eval_df["divergence_bucket"] == "Q5_BEARISH"]
+        # 2b) Ex-Post Descriptive Q1_BULLISH minus Q5_BEARISH Spread (Welch two-sample t-test)
+        q1_df = eval_df[eval_df["ex_post_quintile"] == "Q1_BULLISH"]
+        q5_df = eval_df[eval_df["ex_post_quintile"] == "Q5_BEARISH"]
         for h in HORIZONS:
             v1 = q1_df[f"{ret_prefix}_{h}d"].dropna()
             v5 = q5_df[f"{ret_prefix}_{h}d"].dropna()
@@ -1114,13 +1247,15 @@ def evaluate_post_filing_returns(
                 "t_stat": t_val,
                 "p_value": p_val,
                 "n": len(v1) + len(v5),
+                "n_q1": len(v1),
+                "n_q5": len(v5),
             }
             summary_rows.append(
                 {
                     "run_id": run_id,
                     "metric_group": grp_ls,
                     "benchmark": bm_key,
-                    "method": "POOLED",
+                    "method": "EX_POST_DESCRIPTIVE",
                     "label": "Q1_BULLISH minus Q5_BEARISH",
                     "horizon_days": h,
                     "n_obs": len(v1) + len(v5),
@@ -1132,7 +1267,79 @@ def evaluate_post_filing_returns(
                     "median_excess_ret": spread_med,
                     "hit_rate_pos": None,
                     "expected_sign_hit_rate": None,
-                    "notes": "Welch two-sample t-test",
+                    "notes": "Welch two-sample t-test (ex-post full-sample descriptive sort only)",
+                    "computed_at": now_iso,
+                }
+            )
+
+        # 3a) Strictly Point-in-Time Quintile Buckets (pit_quintile: strictly earlier acceptance_datetime, 25-filing burn-in)
+        for q_label in QUINTILE_LABELS:
+            sub_q = eval_df[eval_df["pit_quintile"] == q_label]
+            for h in HORIZONS:
+                vals = sub_q[f"{ret_prefix}_{h}d"].dropna()
+                n_q = len(vals)
+                summary_rows.append(
+                    {
+                        "run_id": run_id,
+                        "metric_group": grp_pit_q,
+                        "benchmark": bm_key,
+                        "method": "PIT_EXPANDING",
+                        "label": q_label,
+                        "horizon_days": h,
+                        "n_obs": n_q,
+                        "n_quarters": None,
+                        "spearman_ic": None,
+                        "t_stat": None,
+                        "p_value": None,
+                        "mean_excess_ret": float(vals.mean()) if n_q else None,
+                        "median_excess_ret": float(vals.median()) if n_q else None,
+                        "hit_rate_pos": float((vals > 0).mean()) if n_q else None,
+                        "expected_sign_hit_rate": None,
+                        "notes": f"Strictly PIT expanding quantiles (< acceptance_datetime; {PIT_QUINTILE_BURN_IN}-filing burn-in excluded)",
+                        "computed_at": now_iso,
+                    }
+                )
+
+        # 3b) Strictly Point-in-Time Q1_BULLISH minus Q5_BEARISH Spread (Welch two-sample t-test)
+        pq1_df = eval_df[eval_df["pit_quintile"] == "Q1_BULLISH"]
+        pq5_df = eval_df[eval_df["pit_quintile"] == "Q5_BEARISH"]
+        for h in HORIZONS:
+            v1 = pq1_df[f"{ret_prefix}_{h}d"].dropna()
+            v5 = pq5_df[f"{ret_prefix}_{h}d"].dropna()
+            if len(v1) >= 2 and len(v5) >= 2:
+                t_res = stats.ttest_ind(v1, v5, equal_var=False)
+                spread_mean = float(v1.mean() - v5.mean())
+                spread_med = float(v1.median() - v5.median())
+                t_val, p_val = float(t_res.statistic), float(t_res.pvalue)
+            else:
+                spread_mean = spread_med = t_val = p_val = None
+            pit_ls_summary[(bm_key, h)] = {
+                "mean": spread_mean,
+                "median": spread_med,
+                "t_stat": t_val,
+                "p_value": p_val,
+                "n": len(v1) + len(v5),
+                "n_q1": len(v1),
+                "n_q5": len(v5),
+            }
+            summary_rows.append(
+                {
+                    "run_id": run_id,
+                    "metric_group": grp_pit_ls,
+                    "benchmark": bm_key,
+                    "method": "PIT_EXPANDING",
+                    "label": "Q1_BULLISH minus Q5_BEARISH",
+                    "horizon_days": h,
+                    "n_obs": len(v1) + len(v5),
+                    "n_quarters": None,
+                    "spearman_ic": None,
+                    "t_stat": t_val,
+                    "p_value": p_val,
+                    "mean_excess_ret": spread_mean,
+                    "median_excess_ret": spread_med,
+                    "hit_rate_pos": None,
+                    "expected_sign_hit_rate": None,
+                    "notes": f"Welch two-sample t-test (strictly PIT; {PIT_QUINTILE_BURN_IN}-filing burn-in excluded)",
                     "computed_at": now_iso,
                 }
             )
@@ -1186,39 +1393,53 @@ def evaluate_post_filing_returns(
     chart_info = _generate_charts(
         eval_df=eval_df,
         ic_summary=ic_summary,
-        fm_summary=fm_summary,
+        fm_summary=qtr_ic_summary,
         prices=prices,
         charts_dir=charts_dir,
         case_study_ticker=case_study_ticker,
     )
 
+    pit_non_null = int(eval_df["pit_quintile"].notna().sum())
+    pit_burn_in_null = int(eval_df["pit_quintile"].isna().sum())
+
     # Print crisp side-by-side empirical summary to stdout
-    print("\n" + "=" * 132)
-    print("v2.1 POST-FILING MARKET REACTION EVALUATION — SPY vs. GICS SECTOR-ETF & POOLED vs. QUARTERLY FAMA-MACBETH")
-    print("=" * 132)
+    print("\n" + "=" * 136)
+    print(
+        "v2.2 POST-FILING MARKET REACTION EVALUATION — SPY vs. GICS SECTOR-ETF | "
+        "POOLED vs. QUARTERLY CROSS-SECTIONAL RANK IC (TIME-SERIES MEAN & t-STAT)"
+    )
+    print("=" * 136)
     entry_counts = eval_df["entry_rule"].value_counts().to_dict()
     etf_counts = eval_df.groupby("sector_etf")["ticker"].nunique().to_dict()
-    print(f"Evaluated scored filings: {len(eval_df)} | Entry alignment: {entry_counts}")
+    print(
+        f"Evaluated scored filings: {len(eval_df)} | PIT quintiles populated: {pit_non_null} "
+        f"(burn-in null: {pit_burn_in_null}) | Entry alignment: {entry_counts}"
+    )
     print(f"GICS Sector ETFs mapped ({len(sector_etfs)} ETFs / {len(tickers)} tickers): {etf_counts}")
+    print(
+        "Note: Quarterly Cross-Sectional Rank IC uses Fama-MacBeth-style time-series inference on quarterly "
+        "cross-sectional Spearman Rank ICs to address earnings-season clustering—not a multivariate "
+        "Fama-MacBeth (1973) cross-sectional OLS regression."
+    )
 
     print(
-        "\nSide-by-Side Factor Rank IC — Pooled vs. Quarterly Fama-MacBeth (n >= 10 filings/qtr) | SPY vs. GICS Sector-ETF:"
+        "\nSide-by-Side Factor Rank IC — Pooled vs. Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat; n >= 10 filings/qtr):"
     )
     hdr = (
         f"  {'Factor':<32s} | {'Hor':>4s} | {'Exp':>3s} | "
         f"{'Pool SPY (t, p)':<23s} | {'Pool SecETF (t, p)':<23s} | "
-        f"{'FM Qtr SPY (t, p, Hit, Q)':<31s} | {'FM Qtr SecETF (t, p, Hit, Q)'}"
+        f"{'Qtr CS SPY (t, p, Hit, Q)':<31s} | {'Qtr CS SecETF (t, p, Hit, Q)'}"
     )
     print(hdr)
-    print("  " + "-" * 130)
+    print("  " + "-" * 134)
     for col_key, label, exp_sign in FACTOR_SPECS:
         short_lbl = label[:32]
         sign_s = "(-)" if exp_sign < 0 else "(+)"
         for h in HORIZONS:
             ps = ic_summary[("SPY", col_key, h)]
             pe = ic_summary[("SECTOR_ETF", col_key, h)]
-            fs = fm_summary[("SPY", col_key, h)]
-            fe = fm_summary[("SECTOR_ETF", col_key, h)]
+            fs = qtr_ic_summary[("SPY", col_key, h)]
+            fe = qtr_ic_summary[("SECTOR_ETF", col_key, h)]
             ps_s = f"{ps['ic']:+.4f} ({ps['t_stat']:+.2f}, {ps['p_value']:.3f})" if ps["ic"] is not None else "N/A"
             pe_s = f"{pe['ic']:+.4f} ({pe['t_stat']:+.2f}, {pe['p_value']:.3f})" if pe["ic"] is not None else "N/A"
             fs_s = (
@@ -1233,9 +1454,9 @@ def evaluate_post_filing_returns(
             )
             print(f"  {short_lbl:<32s} | +{h:2d}d | {sign_s:>3s} | {ps_s:<23s} | {pe_s:<23s} | {fs_s:<31s} | {fe_s}")
 
-    print("\nDivergence Quintile Mean Excess Returns (D = F - T: Q1_BULLISH [T > F] -> Q5_BEARISH [F > T]) — SPY vs. Sector-ETF:")
+    print("\nEx-Post Descriptive Quintiles (ex_post_quintile — full-sample pd.qcut, non-tradable descriptive sort only):")
     for q_label in QUINTILE_LABELS:
-        sub = eval_df[eval_df["divergence_bucket"] == q_label]
+        sub = eval_df[eval_df["ex_post_quintile"] == q_label]
         parts = []
         for h in HORIZONS:
             vs = sub[f"excess_ret_{h}d"].dropna()
@@ -1244,38 +1465,75 @@ def evaluate_post_filing_returns(
                 parts.append(f"+{h:2d}d: SPY={vs.mean()*100:+.2f}% / Sec={ve.mean()*100:+.2f}% (n={len(vs)})")
         print(f"  {q_label:<12s} | " + " | ".join(parts))
 
-    print("\nLong-Short Spread (Q1_BULLISH - Q5_BEARISH; Long Bullish - Short Bearish):")
+    print("\nEx-Post Descriptive Long-Short Spread (Q1_BULLISH - Q5_BEARISH):")
     for h in HORIZONS:
         ls_spy = ls_summary[("SPY", h)]
         ls_sec = ls_summary[("SECTOR_ETF", h)]
         if ls_spy["mean"] is not None and ls_sec["mean"] is not None:
             print(
-                f"  +{h:2d}d | SPY: mean={ls_spy['mean']*100:+.2f}% (t={ls_spy['t_stat']:+.2f}, p={ls_spy['p_value']:.3f}) "
-                f"| Sector-ETF: mean={ls_sec['mean']*100:+.2f}% (t={ls_sec['t_stat']:+.2f}, p={ls_sec['p_value']:.3f})"
+                f"  +{h:2d}d | SPY: mean={ls_spy['mean']*100:+.2f}% (t={ls_spy['t_stat']:+.2f}, p={ls_spy['p_value']:.3f}, n={ls_spy['n']}) "
+                f"| Sector-ETF: mean={ls_sec['mean']*100:+.2f}% (t={ls_sec['t_stat']:+.2f}, p={ls_sec['p_value']:.3f}, n={ls_sec['n']})"
             )
+
+    print(
+        f"\nStrictly Point-in-Time Quintiles (pit_quintile — strictly earlier acceptance_datetime only, "
+        f"{PIT_QUINTILE_BURN_IN}-filing burn-in excluded):"
+    )
+    for q_label in QUINTILE_LABELS:
+        sub = eval_df[eval_df["pit_quintile"] == q_label]
+        parts = []
+        for h in HORIZONS:
+            vs = sub[f"excess_ret_{h}d"].dropna()
+            ve = sub[f"sector_excess_ret_{h}d"].dropna()
+            if len(vs) and len(ve):
+                parts.append(f"+{h:2d}d: SPY={vs.mean()*100:+.2f}% / Sec={ve.mean()*100:+.2f}% (n={len(vs)})")
+        print(f"  {q_label:<12s} | " + " | ".join(parts))
+
+    print("\nStrictly PIT Long-Short Spread (Q1_BULLISH - Q5_BEARISH; 25-filing burn-in excluded):")
+    for h in HORIZONS:
+        pls_spy = pit_ls_summary[("SPY", h)]
+        pls_sec = pit_ls_summary[("SECTOR_ETF", h)]
+        if pls_spy["mean"] is not None and pls_sec["mean"] is not None:
+            print(
+                f"  +{h:2d}d | SPY: mean={pls_spy['mean']*100:+.2f}% (t={pls_spy['t_stat']:+.2f}, p={pls_spy['p_value']:.3f}, n={pls_spy['n']}) "
+                f"| Sector-ETF: mean={pls_sec['mean']*100:+.2f}% (t={pls_sec['t_stat']:+.2f}, p={pls_sec['p_value']:.3f}, n={pls_sec['n']})"
+            )
+
     print(f"\nCharts saved to {charts_dir} (case study ticker: {chart_info['case_study_ticker']})")
-    print("=" * 132)
+    print("=" * 136)
 
     return {
         "n_evaluated": len(eval_df),
+        "pit_non_null": pit_non_null,
+        "pit_burn_in_null": pit_burn_in_null,
         "entry_rules": entry_counts,
         "sector_etfs": sector_etfs,
         "ic_summary": ic_summary,
-        "fm_summary": fm_summary,
+        "qtr_ic_summary": qtr_ic_summary,
+        "fm_summary": qtr_ic_summary,
         "long_short_spread": ls_summary,
+        "pit_long_short_spread": pit_ls_summary,
         "charts": chart_info,
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Phase 4 (v2.1): Evaluate post-filing excess returns vs SPY & GICS Sector ETFs with Fama-MacBeth IC."
+        description=(
+            "Phase 4 (v2.2): Evaluate post-filing excess returns vs SPY & GICS Sector ETFs with "
+            "Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat) and PIT vs. ex-post quintiles."
+        )
     )
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to SQLite DB")
     parser.add_argument("--charts-dir", type=Path, default=DEFAULT_CHARTS_DIR, help="Output charts directory")
     parser.add_argument("--refresh-prices", action="store_true", help="Force re-download of yfinance prices")
     parser.add_argument("--case-study-ticker", type=str, default=None, help="Optional ticker override for timeline chart")
-    parser.add_argument("--min-quarter-obs", type=int, default=MIN_QUARTER_OBS, help="Min filings per calendar quarter for FM IC")
+    parser.add_argument(
+        "--min-quarter-obs",
+        type=int,
+        default=MIN_QUARTER_OBS,
+        help="Min filings per calendar quarter for Quarterly Cross-Sectional Rank IC",
+    )
     args = parser.parse_args()
     evaluate_post_filing_returns(
         db_path=args.db,

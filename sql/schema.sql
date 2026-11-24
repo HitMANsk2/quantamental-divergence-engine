@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS divergence_signals (
 CREATE INDEX IF NOT EXISTS idx_signals_pit_regime
     ON divergence_signals(filing_date, divergence_regime, divergence_score);
 
--- 9. Post-Filing Forward Excess Return Evaluations (v2.1: SPY + GICS Sector-ETF, strictly anchored after acceptance_datetime)
+-- 9. Post-Filing Forward Excess Return Evaluations (v2.2: SPY + GICS Sector-ETF, ex-post vs. strictly PIT quintiles)
 CREATE TABLE IF NOT EXISTS return_evaluations (
     accession_number        TEXT PRIMARY KEY REFERENCES filings(accession_number) ON DELETE CASCADE,
     run_id                  TEXT NOT NULL REFERENCES pipeline_runs(run_id),
@@ -213,7 +213,9 @@ CREATE TABLE IF NOT EXISTS return_evaluations (
     tone_score              REAL,
     divergence_score        REAL,
     divergence_regime       TEXT,
-    divergence_bucket       TEXT,                  -- Q1_BULLISH .. Q5_BEARISH
+    divergence_bucket       TEXT,                  -- Legacy alias for ex_post_quintile (descriptive full-sample sort only)
+    ex_post_quintile        TEXT,                  -- Descriptive full-sample pd.qcut quintile (Q1_BULLISH .. Q5_BEARISH; non-tradable)
+    pit_quintile            TEXT,                  -- Strictly PIT quintile using only strictly earlier acceptance_datetime (NULL for 25-filing burn-in)
     stock_ret_5d            REAL,
     spy_ret_5d              REAL,
     excess_ret_5d           REAL,
@@ -238,24 +240,24 @@ CREATE TABLE IF NOT EXISTS return_evaluations (
 CREATE INDEX IF NOT EXISTS idx_returns_ticker_entry
     ON return_evaluations(ticker, entry_date);
 
--- 10. Empirical Validation Summary Metrics (v2.1: Pooled + Quarterly Fama-MacBeth IC, SPY + Sector-ETF)
+-- 10. Empirical Validation Summary Metrics (v2.2: Pooled + Quarterly Cross-Sectional Rank IC, Ex-Post & PIT Quintiles, SPY + Sector-ETF)
 CREATE TABLE IF NOT EXISTS validation_summary (
     summary_id              INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id                  TEXT NOT NULL REFERENCES pipeline_runs(run_id),
-    metric_group            TEXT NOT NULL,         -- 'RANK_IC', 'RANK_IC_SECTOR', 'FM_QUARTERLY_IC_SPY', 'FM_QUARTERLY_IC_SECTOR', 'QUINTILE_BUCKET', ...
+    metric_group            TEXT NOT NULL,         -- 'RANK_IC', 'RANK_IC_SECTOR', 'QTR_CROSS_SEC_IC_SPY', 'QTR_CROSS_SEC_IC_SECTOR', 'QUINTILE_BUCKET', 'PIT_QUINTILE_BUCKET', ...
     benchmark               TEXT NOT NULL DEFAULT 'SPY',       -- 'SPY' or 'SECTOR_ETF'
-    method                  TEXT NOT NULL DEFAULT 'POOLED',    -- 'POOLED' or 'FAMA_MACBETH_QUARTERLY'
+    method                  TEXT NOT NULL DEFAULT 'POOLED',    -- 'POOLED', 'QUARTERLY_CROSS_SECTIONAL_TS', 'EX_POST_DESCRIPTIVE', 'PIT_EXPANDING'
     label                   TEXT NOT NULL,
     horizon_days            INTEGER NOT NULL,      -- 5, 21, 63
     n_obs                   INTEGER NOT NULL,
-    n_quarters              INTEGER,               -- Qualifying calendar quarters (n >= 10) for Fama-MacBeth
+    n_quarters              INTEGER,               -- Qualifying calendar quarters (n >= 10) for quarterly cross-sectional time-series inference
     spearman_ic             REAL,
     t_stat                  REAL,
     p_value                 REAL,
     mean_excess_ret         REAL,
     median_excess_ret       REAL,
     hit_rate_pos            REAL,
-    expected_sign_hit_rate  REAL,                  -- % of quarters with expected IC sign (Fama-MacBeth)
+    expected_sign_hit_rate  REAL,                  -- % of quarters with expected IC sign (quarterly cross-sectional Rank IC)
     notes                   TEXT,
     computed_at             TEXT NOT NULL
 );

@@ -545,33 +545,46 @@ def build_excel_report(
     _auto_fit_columns(ws_hist, max_width=32, fixed_widths={len(hist_headers) - 1: 34})
 
     # =========================================================================
+    # TAB 3: Empirical_Validation (v2.2: SPY vs. GICS Sector-ETF, Quarterly Cross-Sectional Rank IC & PIT vs. Ex-Post Quintiles)
     # =========================================================================
-    # TAB 3: Empirical_Validation (v2.1: SPY vs. GICS Sector-ETF & Pooled vs. Quarterly Fama-MacBeth)
-    # =========================================================================
-    ws_emp["A1"] = "Empirical Validation (v2.1) — SPY vs. GICS Sector-ETF & Pooled vs. Quarterly Fama-MacBeth"
+    ws_emp["A1"] = (
+        "Empirical Validation (v2.2) — SPY vs. GICS Sector-ETF | "
+        "Pooled vs. Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat) & PIT vs. Ex-Post Quintiles"
+    )
     ws_emp["A1"].font = TITLE_FONT
     ws_emp.merge_cells("A1:R1")
     ws_emp.row_dimensions[1].height = 26
 
     ws_emp["A2"] = (
         "Entry anchored strictly after SEC acceptance_datetime (15:30 ET cutoff; post-15:30 ET or weekend/missing -> next trading day close). "
-        "Benchmarked against both SPY and SPDR GICS Sector ETFs (XLK, XLV, XLI, XLP, XLY, XLE, XLC, XLB) with Pooled and Quarterly Fama-MacBeth (n >= 10 filings/qtr) inference."
+        "Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat; n >= 10 filings/qtr) uses Fama-MacBeth-style time-series inference on "
+        "quarterly cross-sectional Spearman Rank ICs to address earnings-season clustering—not a multivariate Fama-MacBeth (1973) cross-sectional OLS regression."
     )
     ws_emp["A2"].font = Font(name=FONT_FAMILY, size=10, italic=True, color=SLATE)
+    ws_emp["A2"].alignment = Alignment(vertical="center", wrap_text=True)
     ws_emp.merge_cells("A2:R2")
+    ws_emp.row_dimensions[2].height = 32
 
     # Index validation_summary rows for clean side-by-side alignment
     val_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
+    ic_groups = {
+        "RANK_IC",
+        "RANK_IC_SECTOR",
+        "QTR_CROSS_SEC_IC_SPY",
+        "QTR_CROSS_SEC_IC_SECTOR",
+        "FM_QUARTERLY_IC_SPY",
+        "FM_QUARTERLY_IC_SECTOR",
+    }
     for vr in val_summary_rows:
-        key_id = vr["notes"] if vr["metric_group"] in {"RANK_IC", "RANK_IC_SECTOR", "FM_QUARTERLY_IC_SPY", "FM_QUARTERLY_IC_SECTOR"} else vr["label"]
+        key_id = vr["notes"] if vr["metric_group"] in ic_groups else vr["label"]
         val_by_key[(vr["metric_group"], str(key_id), int(vr["horizon_days"]))] = vr
 
-    # Section A: Side-by-Side Factor Rank IC (SPY vs. GICS Sector-ETF | Pooled vs. Quarterly Fama-MacBeth)
+    # Section A: Side-by-Side Factor Rank IC (SPY vs. GICS Sector-ETF | Pooled vs. Quarterly Cross-Sectional Rank IC)
     cur_r = 4
     ws_emp.cell(
         cur_r,
         1,
-        "Section A: Factor Spearman Rank IC — SPY vs. GICS Sector-ETF & Pooled vs. Quarterly Fama-MacBeth (n >= 10 filings/qtr)",
+        "Section A: Factor Spearman Rank IC — SPY vs. GICS Sector-ETF & Pooled vs. Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat; n >= 10 filings/qtr)",
     ).font = SUBHEADER_FONT
     ws_emp.cell(cur_r, 1).fill = SECTION_FILL
     ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=18)
@@ -580,8 +593,8 @@ def build_excel_report(
         "Signal / Factor", "Horizon (d)", "Exp Sign",
         "Pooled SPY IC", "Pooled SPY t", "Pooled SPY p",
         "Pooled SecETF IC", "Pooled SecETF t", "Pooled SecETF p",
-        "FM Qtr SPY Mean IC", "FM Qtr SPY t", "FM Qtr SPY p", "FM SPY Hit %",
-        "FM Qtr SecETF Mean IC", "FM Qtr SecETF t", "FM Qtr SecETF p", "FM SecETF Hit %",
+        "Qtr CS SPY Mean IC", "Qtr CS SPY t", "Qtr CS SPY p", "Qtr CS SPY Hit %",
+        "Qtr CS SecETF Mean IC", "Qtr CS SecETF t", "Qtr CS SecETF p", "Qtr CS SecETF Hit %",
         "Q (n>=10)",
     ]
     cur_r += 1
@@ -617,15 +630,15 @@ def build_excel_report(
         fkey = str(row_ic["notes"] or "")
         h_d = int(row_ic["horizon_days"])
         r_psec = val_by_key.get(("RANK_IC_SECTOR", fkey, h_d), {})
-        r_fm_spy = val_by_key.get(("FM_QUARTERLY_IC_SPY", fkey, h_d), {})
-        r_fm_sec = val_by_key.get(("FM_QUARTERLY_IC_SECTOR", fkey, h_d), {})
+        r_q_spy = val_by_key.get(("QTR_CROSS_SEC_IC_SPY", fkey, h_d)) or val_by_key.get(("FM_QUARTERLY_IC_SPY", fkey, h_d), {})
+        r_q_sec = val_by_key.get(("QTR_CROSS_SEC_IC_SECTOR", fkey, h_d)) or val_by_key.get(("FM_QUARTERLY_IC_SECTOR", fkey, h_d), {})
         vals = [
             row_ic["label"], h_d, exp_sign_labels.get(fkey, ""),
             row_ic["spearman_ic"], row_ic["t_stat"], row_ic["p_value"],
             r_psec.get("spearman_ic"), r_psec.get("t_stat"), r_psec.get("p_value"),
-            r_fm_spy.get("spearman_ic"), r_fm_spy.get("t_stat"), r_fm_spy.get("p_value"), r_fm_spy.get("expected_sign_hit_rate"),
-            r_fm_sec.get("spearman_ic"), r_fm_sec.get("t_stat"), r_fm_sec.get("p_value"), r_fm_sec.get("expected_sign_hit_rate"),
-            r_fm_spy.get("n_quarters"),
+            r_q_spy.get("spearman_ic"), r_q_spy.get("t_stat"), r_q_spy.get("p_value"), r_q_spy.get("expected_sign_hit_rate"),
+            r_q_sec.get("spearman_ic"), r_q_sec.get("t_stat"), r_q_sec.get("p_value"), r_q_sec.get("expected_sign_hit_rate"),
+            r_q_spy.get("n_quarters"),
         ]
         for ci, v in enumerate(vals, start=1):
             c = ws_emp.cell(cur_r, ci, v)
@@ -633,27 +646,11 @@ def build_excel_report(
             if ci == 1 and fkey in {"divergence_score", "accrual_ratio"}:
                 c.font = BOLD_BODY_FONT
 
-    # Section B: Divergence Quintile Buckets + Long-Short Spread (SPY vs. GICS Sector-ETF Side-by-Side)
-    cur_r += 2
-    ws_emp.cell(
-        cur_r,
-        1,
-        "Section B: Divergence Quintile Buckets (D = F - T: Q1_BULLISH = Lowest D [T > F] -> Q5_BEARISH = Highest D [F > T]) & Long-Short Spread — SPY vs. GICS Sector-ETF",
-    ).font = SUBHEADER_FONT
-    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
-    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=13)
-
     q_hdrs = [
         "Bucket / Spread", "Horizon (d)", "N Obs",
         "SPY Mean Ex Ret", "SPY Med Ex Ret", "SPY Hit % (>0)", "SPY Welch t", "SPY p-Val",
         "SecETF Mean Ex Ret", "SecETF Med Ex Ret", "SecETF Hit % (>0)", "SecETF Welch t", "SecETF p-Val",
     ]
-    cur_r += 1
-    for ci, h in enumerate(q_hdrs, start=1):
-        ws_emp.cell(cur_r, ci, h)
-    _style_header_row(ws_emp, cur_r, len(q_hdrs))
-
-    q_rows = [r for r in val_summary_rows if r["metric_group"] in {"QUINTILE_BUCKET", "LONG_SHORT_SPREAD"}]
     q_fmts = [
         None, FMT_INT, FMT_INT,
         FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_PCT, FMT_SCORE, FMT_PVAL,
@@ -664,6 +661,24 @@ def build_excel_report(
         "right", "right", "right", "right", "right",
         "right", "right", "right", "right", "right",
     ]
+
+    # Section B1: Ex-Post Descriptive Quintile Buckets + Long-Short Spread (Non-Tradable Descriptive Sort Only)
+    cur_r += 2
+    ws_emp.cell(
+        cur_r,
+        1,
+        "Section B1: Ex-Post Descriptive Divergence Quintiles (ex_post_quintile — Full-Sample pd.qcut, Non-Tradable Descriptive Sort Only; "
+        "Q1_BULLISH = Lowest D [T > F] -> Q5_BEARISH = Highest D [F > T]) & Long-Short Spread — SPY vs. GICS Sector-ETF",
+    ).font = SUBHEADER_FONT
+    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=13)
+
+    cur_r += 1
+    for ci, h in enumerate(q_hdrs, start=1):
+        ws_emp.cell(cur_r, ci, h)
+    _style_header_row(ws_emp, cur_r, len(q_hdrs))
+
+    q_rows = [r for r in val_summary_rows if r["metric_group"] in {"QUINTILE_BUCKET", "LONG_SHORT_SPREAD"}]
     for qr in q_rows:
         cur_r += 1
         sec_grp = "QUINTILE_BUCKET_SECTOR" if qr["metric_group"] == "QUINTILE_BUCKET" else "LONG_SHORT_SPREAD_SECTOR"
@@ -677,6 +692,43 @@ def build_excel_report(
             c = ws_emp.cell(cur_r, ci, v)
             _style_data_cell(c, cur_r, q_fmts[ci - 1], q_aligns[ci - 1])
             if qr["metric_group"] == "LONG_SHORT_SPREAD":
+                c.font = BOLD_BODY_FONT
+                c.fill = SECTION_FILL
+
+    # Section B2: Strictly Point-in-Time Quintile Buckets + PIT Long-Short Spread (25-Filing Burn-In Excluded)
+    cur_r += 2
+    ws_emp.cell(
+        cur_r,
+        1,
+        "Section B2: Strictly Point-in-Time Divergence Quintiles (pit_quintile — Strictly Earlier acceptance_datetime Only, 25-Filing Burn-In Excluded; "
+        "Q1_BULLISH = Lowest D [T > F] -> Q5_BEARISH = Highest D [F > T]) & PIT Long-Short Spread — SPY vs. GICS Sector-ETF",
+    ).font = SUBHEADER_FONT
+    ws_emp.cell(cur_r, 1).fill = SECTION_FILL
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=13)
+
+    cur_r += 1
+    for ci, h in enumerate(q_hdrs, start=1):
+        ws_emp.cell(cur_r, ci, h)
+    _style_header_row(ws_emp, cur_r, len(q_hdrs))
+
+    pit_q_rows = [r for r in val_summary_rows if r["metric_group"] in {"PIT_QUINTILE_BUCKET", "PIT_LONG_SHORT_SPREAD"}]
+    for qr in pit_q_rows:
+        cur_r += 1
+        sec_grp = (
+            "PIT_QUINTILE_BUCKET_SECTOR"
+            if qr["metric_group"] == "PIT_QUINTILE_BUCKET"
+            else "PIT_LONG_SHORT_SPREAD_SECTOR"
+        )
+        qs = val_by_key.get((sec_grp, str(qr["label"]), int(qr["horizon_days"])), {})
+        vals = [
+            qr["label"], qr["horizon_days"], qr["n_obs"],
+            qr["mean_excess_ret"], qr["median_excess_ret"], qr["hit_rate_pos"], qr["t_stat"], qr["p_value"],
+            qs.get("mean_excess_ret"), qs.get("median_excess_ret"), qs.get("hit_rate_pos"), qs.get("t_stat"), qs.get("p_value"),
+        ]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_emp.cell(cur_r, ci, v)
+            _style_data_cell(c, cur_r, q_fmts[ci - 1], q_aligns[ci - 1])
+            if qr["metric_group"] == "PIT_LONG_SHORT_SPREAD":
                 c.font = BOLD_BODY_FONT
                 c.fill = SECTION_FILL
 
@@ -712,15 +764,20 @@ def build_excel_report(
             if ci == 1 and v in REGIME_STYLES:
                 c.fill, c.font = REGIME_STYLES[v]
 
-    # Section D: Filing-Level Return Audit Table (SPY & GICS Sector-ETF)
+    # Section D: Filing-Level Return Audit Table (SPY & GICS Sector-ETF; Ex-Post & PIT Quintiles)
     cur_r += 2
-    ws_emp.cell(cur_r, 1, "Section D: Filing-Level Post-Filing Return Audit Trail (SPY & GICS Sector-ETF)").font = SUBHEADER_FONT
+    ws_emp.cell(
+        cur_r,
+        1,
+        "Section D: Filing-Level Post-Filing Return Audit Trail (SPY & GICS Sector-ETF | ex_post_quintile vs. pit_quintile)",
+    ).font = SUBHEADER_FONT
     ws_emp.cell(cur_r, 1).fill = SECTION_FILL
-    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=23)
+    ws_emp.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=24)
 
     ev_hdrs = [
         "Ticker", "Sector ETF", "Form", "Period End", "Filing Date", "Filing Qtr", "Acceptance (ET)",
-        "Entry Rule", "Entry Date", "F-Score", "T-Score", "D-Score (F-T)", "Regime", "Quintile",
+        "Entry Rule", "Entry Date", "F-Score", "T-Score", "D-Score (F-T)", "Regime",
+        "ex_post_quintile (Descriptive)", "pit_quintile (Strictly PIT)",
         "Stock +5d", "SPY Ex +5d", "SecETF Ex +5d",
         "Stock +21d", "SPY Ex +21d", "SecETF Ex +21d",
         "Stock +63d", "SPY Ex +63d", "SecETF Ex +63d",
@@ -732,14 +789,16 @@ def build_excel_report(
 
     ev_fmts = [
         None, None, None, FMT_DATE, FMT_DATE, None, None,
-        None, FMT_DATE, FMT_SCORE, FMT_SCORE, FMT_SCORE, None, None,
+        None, FMT_DATE, FMT_SCORE, FMT_SCORE, FMT_SCORE, None,
+        None, None,
         FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2,
         FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2,
         FMT_SIGNED_PCT2, FMT_SIGNED_PCT2, FMT_SIGNED_PCT2,
     ]
     ev_aligns = [
         "center", "center", "center", "center", "center", "center", "center",
-        "center", "center", "right", "right", "right", "center", "center",
+        "center", "center", "right", "right", "right", "center",
+        "center", "center",
         "right", "right", "right",
         "right", "right", "right",
         "right", "right", "right",
@@ -750,7 +809,7 @@ def build_excel_report(
             ev["ticker"], ev.get("sector_etf"), ev["form_type"], ev["period_end_date"], ev["filing_date"],
             ev.get("filing_quarter"), (ev["acceptance_et"] or "")[:19], ev["entry_rule"], ev["entry_date"],
             ev["fundamentals_score"], ev["tone_score"], ev["divergence_score"],
-            ev["divergence_regime"], ev["divergence_bucket"],
+            ev["divergence_regime"], ev.get("ex_post_quintile") or ev.get("divergence_bucket"), ev.get("pit_quintile"),
             ev["stock_ret_5d"], ev["excess_ret_5d"], ev.get("sector_excess_ret_5d"),
             ev["stock_ret_21d"], ev["excess_ret_21d"], ev.get("sector_excess_ret_21d"),
             ev["stock_ret_63d"], ev["excess_ret_63d"], ev.get("sector_excess_ret_63d"),
@@ -764,7 +823,7 @@ def build_excel_report(
                 c.fill, c.font = REGIME_STYLES[v]
 
     ws_emp.freeze_panes = "A4"
-    _auto_fit_columns(ws_emp, max_width=36, fixed_widths={1: 36, 7: 22, 8: 34})
+    _auto_fit_columns(ws_emp, max_width=36, fixed_widths={1: 36, 7: 22, 8: 34, 14: 24, 15: 22})
 
     # =========================================================================
     # TAB 4: Fundamentals_Detail (XBRL Audit Trail + Avg Assets & Accruals)
@@ -962,14 +1021,14 @@ def build_excel_report(
     # =========================================================================
     # TAB 1: Executive_Summary (Dynamic Column-Letter Formulas + Highlights)
     # =========================================================================
-    ws_exec["A1"] = "Automated Earnings & Management Tone Divergence Engine (v2.1) — Executive Summary"
+    ws_exec["A1"] = "Automated Earnings & Management Tone Divergence Engine (v2.2) — Executive Summary"
     ws_exec["A1"].font = TITLE_FONT
     ws_exec.merge_cells("A1:K1")
     ws_exec.row_dimensions[1].height = 28
 
     ws_exec["A2"] = (
         "26 Non-Financial Dow 30 Universe (Excl. AXP, GS, JPM, TRV, V) | Expanding PiT 5/95 Winsorization | "
-        "Avg-Assets Sloan Accruals | SPY & GICS Sector-ETF Excess Returns | Quarterly Fama-MacBeth IC | Zero ML/LLM"
+        "Avg-Assets Sloan Accruals | SPY & GICS Sector-ETF | Quarterly Cross-Sectional Rank IC | PIT vs. Ex-Post Quintiles | Zero ML/LLM"
     )
     ws_exec["A2"].font = Font(name=FONT_FAMILY, size=10, italic=True, color=SLATE)
     ws_exec.merge_cells("A2:K2")
@@ -981,7 +1040,7 @@ def build_excel_report(
 
     univ_list = json.loads(run["universe_json"])
     meta_pairs = [
-        ("Engine Version", "v2.1 (GICS Sector-ETF + Quarterly Fama-MacBeth)"),
+        ("Engine Version", "v2.2 (PIT vs. Ex-Post Quintiles + GICS Sector-ETF + Quarterly Cross-Sectional Rank IC)"),
         ("As-Of Cutoff Date", as_of_date),
         ("Universe Size", f"{len(univ_list)} non-financial Dow tickers (Excl: {', '.join(EXCLUDED_FINANCIAL_DOW_TICKERS)})"),
         ("Total Filings Analyzed", len(all_signals)),
@@ -1121,7 +1180,7 @@ def build_excel_report(
     # =========================================================================
     # TAB 8: Methodology_&_Audit (Methodology + Data QA Gate + Exceptions)
     # =========================================================================
-    ws_meth["A1"] = "v2.1 Methodology, Data QA Gate Coverage Audit & Exceptions Log"
+    ws_meth["A1"] = "v2.2 Methodology, Data QA Gate Coverage Audit & Exceptions Log"
     ws_meth["A1"].font = TITLE_FONT
     ws_meth.merge_cells("A1:Q1")
     ws_meth.row_dimensions[1].height = 26
@@ -1130,18 +1189,18 @@ def build_excel_report(
         ("Universe & Exclusions", f"26 non-financial Dow 30 tickers (25 current non-financial Dow 30 + INTC through Nov 2024). Explicitly excluded Financials/Banks/Insurers: {', '.join(EXCLUDED_FINANCIAL_DOW_TICKERS)}."),
         ("Zero Black-Box ML/LLM", "100% deterministic closed-form scoring: SRAF Loughran-McDonald dictionary counts + PiT TF-IDF cosine similarity + XBRL GAAP accounting ratios."),
         ("Divergence Sign Convention (D = F - T)", "D = Fundamentals Score (F) - Management Tone & Stability Score (T). Positive D (F > T; BEARISH_DIVERGENCE when D >= +1.00 and T < 0) flags strong backward-looking financials outpacing deteriorating or heavily rewritten narrative. Negative D (T > F; BULLISH_DIVERGENCE when D <= -1.00 and T > 0) flags weak financials paired with stabilizing/improving narrative."),
-        ("Quintile & Spread Sign Mapping", "Ascending cross-sectional quintiles on D = F - T: Q1_BULLISH (lowest/most negative D; T > F) -> Q3_MID (neutral) -> Q5_BEARISH (highest/most positive D; F > T). Long-Short spread = Q1_BULLISH - Q5_BEARISH (Long Bullish Divergence, Short Bearish Divergence). Expected Spearman Rank IC of D = F - T vs. forward excess returns is NEGATIVE."),
+        ("Quintile & Spread Sign Mapping (Ex-Post vs. PIT)", "Ascending quintiles on D = F - T: Q1_BULLISH (lowest/most negative D; T > F) -> Q3_MID (neutral) -> Q5_BEARISH (highest/most positive D; F > T). Long-Short spread = Q1_BULLISH - Q5_BEARISH (Long Bullish, Short Bearish); expected Spearman Rank IC of D = F - T vs. forward excess returns is NEGATIVE. `ex_post_quintile` is a full-sample pd.qcut descriptive cross-sectional sort ONLY (non-tradable). `pit_quintile` is strictly point-in-time: empirical 20th/40th/60th/80th percentile cutoffs computed exclusively over scored filings with strictly earlier acceptance_datetime, with the initial 25-filing burn-in marked null."),
         ("Average-Assets Accrual Ratio", "Sloan (1996) Accrual Ratio = (Net Income - Discrete OCF) / Avg Total Assets, where Avg Total Assets = 0.5 * (Beginning Assets + Ending Assets) resolved strictly point-in-time."),
         ("Expanding PiT 5/95 Winsorization", "Before z-scoring every sub-factor at filing_date = t, the expanding reference pool (strictly filing_date <= t) and target value are clipped to [P05, P95] computed exclusively on <= t observations, then MAD-standardized and clipped to [-3, +3]."),
         ("YTD Cash Flow Standardization", "10-Q Q1 = 3M YTD direct; Q2 discrete = YTD_Q2 - prior PiT same-FY YTD_Q1; Q3 discrete = YTD_Q3 - prior PiT same-FY YTD_Q2; 10-K = Full-Year direct (Q4 derived FY - YTD_Q3 for audit)."),
         ("Post-Filing Return Alignment", "yfinance Adjusted Close vs. SPY & SPDR GICS Sector ETFs (+5d, +21d, +63d trading days) anchored strictly after SEC SGML acceptance_datetime (15:30 ET cutoff -> post-15:30 ET/weekend/missing anchors at NEXT trading day close)."),
-        ("GICS Sector-ETF Benchmarking (v2.1)", "Every non-financial Dow 26 ticker is strictly mapped (fail-loud if unmapped) to its official SPDR GICS Sector ETF: XLK (7: AAPL,CRM,CSCO,IBM,INTC,MSFT,NVDA), XLV (4: AMGN,JNJ,MRK,UNH), XLI (4: BA,CAT,HON,MMM), XLY (4: AMZN,HD,MCD,NKE), XLP (3: KO,PG,WMT), XLC (2: DIS,VZ), XLE (1: CVX), XLB (1: SHW). Sector-adjusted excess return = Stock Return - Sector ETF Return over identical entry/exit closes."),
-        ("Quarterly Fama-MacBeth Rank IC (v2.1)", "To control for earnings-season clustering and overlapping +63d windows, filings are grouped by calendar filing quarter (requiring n >= 10 filings/quarter). Cross-sectional Spearman Rank IC is computed per quarter, and time-series mean IC, Student-t statistic (df = Q - 1), two-sided p-value, and expected-sign quarterly hit rate are reported alongside pooled ICs for both SPY and Sector-ETF benchmarks."),
+        ("GICS Sector-ETF Benchmarking (v2.1+)", "Every non-financial Dow 26 ticker is strictly mapped (fail-loud if unmapped) to its official SPDR GICS Sector ETF: XLK (7: AAPL,CRM,CSCO,IBM,INTC,MSFT,NVDA), XLV (4: AMGN,JNJ,MRK,UNH), XLI (4: BA,CAT,HON,MMM), XLY (4: AMZN,HD,MCD,NKE), XLP (3: KO,PG,WMT), XLC (2: DIS,VZ), XLE (1: CVX), XLB (1: SHW). Sector-adjusted excess return = Stock Return - Sector ETF Return over identical entry/exit closes."),
+        ("Quarterly Cross-Sectional Rank IC (Time-Series Mean & t-stat)", "Filings are grouped by calendar filing quarter (requiring n >= 10 filings/quarter), cross-sectional Spearman Rank IC is computed per quarter, and time-series mean IC, Student-t statistic (df = Q - 1), two-sided p-value, and expected-sign quarterly hit rate are reported for both SPY and Sector-ETF benchmarks. This uses Fama-MacBeth-style time-series inference on quarterly cross-sectional Spearman Rank ICs to address earnings-season clustering—not a multivariate Fama-MacBeth (1973) cross-sectional OLS regression."),
         ("Lexicon Checksum (SHA-256)", f"{run['lexicon_version']} | {run['lexicon_sha256']}"),
         ("Run Config Snapshot (JSON)", run["config_json"]),
     ]
 
-    ws_meth["A3"] = "Section 1: v2.1 Methodology & Reproducibility Parameters"
+    ws_meth["A3"] = "Section 1: v2.2 Methodology & Reproducibility Parameters"
     ws_meth["A3"].font = SUBHEADER_FONT
     ws_meth["A3"].fill = SECTION_FILL
     ws_meth.merge_cells("A3:Q3")
@@ -1154,11 +1213,11 @@ def build_excel_report(
         c1.font = BOLD_BODY_FONT
         c1.fill = ZEBRA_FILL
         c1.border = CELL_BORDER
-        c1.alignment = Alignment(vertical="center")
+        c1.alignment = Alignment(vertical="center", wrap_text=True)
         c2.font = BODY_FONT
         c2.border = CELL_BORDER
         c2.alignment = Alignment(vertical="center", wrap_text=True)
-        ws_meth.row_dimensions[cur_r].height = 42 if len(desc) > 220 else (28 if len(desc) > 130 else 20)
+        ws_meth.row_dimensions[cur_r].height = 54 if len(desc) > 360 else (42 if len(desc) > 220 else (28 if len(desc) > 130 else 20))
         cur_r += 1
 
     # Section 2: Data QA Gate Coverage Audit Table

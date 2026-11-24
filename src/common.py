@@ -159,7 +159,7 @@ def get_db_connection(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connecti
 
 
 def init_db(conn: sqlite3.Connection, schema_path: Path = SCHEMA_PATH) -> None:
-    """Apply sql/schema.sql idempotently and migrate v1 -> v2 -> v2.1 columns if needed."""
+    """Apply sql/schema.sql idempotently and migrate v1 -> v2 -> v2.1 -> v2.2 columns if needed."""
     ddl = schema_path.read_text(encoding="utf-8")
     conn.executescript(ddl)
 
@@ -174,6 +174,8 @@ def init_db(conn: sqlite3.Connection, schema_path: Path = SCHEMA_PATH) -> None:
             ("filing_quarter", "TEXT"),
             ("sector_etf", "TEXT"),
             ("sector_name", "TEXT"),
+            ("ex_post_quintile", "TEXT"),
+            ("pit_quintile", "TEXT"),
             ("sector_ret_5d", "REAL"),
             ("sector_excess_ret_5d", "REAL"),
             ("sector_ret_21d", "REAL"),
