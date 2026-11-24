@@ -550,11 +550,13 @@ def test_future_data_injection_pit_zscores_and_pit_quintiles_bit_identical(tmp_p
 
     def _run_and_snapshot(extra_score_shock: dict[str, float] | None = None) -> pd.DataFrame:
         # Deliberately pass as_of_date=None so Phase 2 processes the ENTIRE DB through the latest filing_date!
-        signals_mod.run_signal_pipeline(db_path=db_path, as_of_date=None, print_qa=False)
+        run_res = signals_mod.run_signal_pipeline(db_path=db_path, as_of_date=None, print_qa=False)
+        run_id = run_res["run_id"]
         c = get_db_connection(db_path)
-        run_id = c.execute(
-            "SELECT run_id FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC LIMIT 1"
-        ).fetchone()["run_id"]
+        latest_row = c.execute(
+            "SELECT run_id FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+        assert latest_row is not None and latest_row["run_id"] == run_id
         rows = [
             dict(r)
             for r in c.execute(
@@ -977,7 +979,7 @@ def test_live_db_divergence_sign_and_pit_vs_ex_post_quintiles():
     """Verify live SQLite D = F - T invariants, ex_post_quintile monotonicity, and pit_quintile 25-filing burn-in."""
     conn = get_db_connection(DEFAULT_DB_PATH)
     run_row = conn.execute(
-        "SELECT run_id FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC LIMIT 1"
+        "SELECT run_id FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC, rowid DESC LIMIT 1"
     ).fetchone()
     assert run_row is not None
     run_id = run_row["run_id"]

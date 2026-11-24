@@ -939,7 +939,7 @@ def evaluate_post_filing_returns(
     init_db(conn)
 
     run_row = conn.execute(
-        "SELECT * FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC LIMIT 1"
+        "SELECT * FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC, rowid DESC LIMIT 1"
     ).fetchone()
     if not run_row:
         raise RuntimeError("No successful pipeline_runs record found. Run Phase 2 first.")

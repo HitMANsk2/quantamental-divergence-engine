@@ -206,7 +206,7 @@ def _auto_fit_columns(ws, max_width: int = 42, min_width: int = 10, fixed_widths
 
 def _load_latest_run(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT * FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC, started_at DESC LIMIT 1"
+        "SELECT * FROM pipeline_runs WHERE status = 'SUCCESS' ORDER BY completed_at DESC, started_at DESC, rowid DESC LIMIT 1"
     ).fetchone()
     if not row:
         raise RuntimeError("No successful pipeline_runs record found. Run src/02_compute_signals.py first.")
